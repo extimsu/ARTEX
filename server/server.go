@@ -310,6 +310,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.chatBridges = newChatBridgeRunner(m.pg)
 		s.chatBridges.handlers = s.chatBridgeHandlers
 		go s.chatBridges.Run(s.ctx)
+		if m.interceptor != nil {
+			go s.runChatBridgeApprovals(s.ctx) // approval requests pushed with Allow/Block buttons
+		}
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
@@ -487,8 +490,9 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		for _, p := range profs {
 			if p.Name == "default" {
 				// A header saved for one gateway must not follow the legacy
-				// endpoint's default profile to another destination.
-				if !sameLLMEndpoint(format, cfg.BaseURL, p.Format, p.BaseURL) {
+				// endpoint's default profile to another destination or egress
+				// proxy.
+				if !sameLLMRoute(format, cfg.BaseURL, cfg.Proxy, p.Format, p.BaseURL, p.Proxy) {
 					clearCustomHeaders = true
 				}
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
@@ -1327,7 +1331,8 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
 
-// control pauses/resumes a task's autonomous execution (planner + workers).
+// control pauses/resumes a task's autonomous execution (planner + workers);
+// resume_planning clears the planner recovery state of a running task.
 func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -1341,8 +1346,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "resume_planning" {
+		writeErr(w, 400, "action must be pause|resume|resume_planning")
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)
@@ -1557,9 +1562,9 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.ContextWindowK = k
 	}
 	// A rotated token at the same gateway still uses that gateway's saved
-	// headers. Neither secret follows a changed endpoint.
+	// headers. Neither secret follows a changed endpoint or egress proxy.
 	s.cfgMu.Lock()
-	if sameLLMEndpoint(req.Provider, req.BaseURL, s.llmCfg.Provider(), s.llmCfg.BaseURL) {
+	if sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, s.llmCfg.Provider(), s.llmCfg.BaseURL, s.llmCfg.Proxy) {
 		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 			cfg.APIKey = s.llmCfg.APIKey
 		}
@@ -1707,7 +1712,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg.UserAgent = ua
 	cfg.CustomHeaders = req.CustomHeaders
-	if stored != nil && cfg.CustomHeaders == "" && sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL) {
+	if stored != nil && cfg.CustomHeaders == "" && sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy) {
 		cfg.CustomHeaders = stored.CustomHeaders
 	}
 	if _, err := agent.ParseBedrockGatewayHeaders(cfg.CustomHeaders); err != nil {
@@ -1718,12 +1723,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if cfg.NeedsAPIKey() {
 		// API key resolution precedence: form input > the named profile's stored key > the global config's key.
 		// A stored profile's key is never sent back to the browser, so the form is empty when testing a stored profile and the key comes from the DB.
-		// A saved key is only sent to the endpoint it was saved for: base_url and
-		// provider come from the form, so without this check the test button sends
-		// the saved key to any host typed into the form.
+		// Saved credentials follow only their saved endpoint and proxy. An HTTP
+		// proxy can observe a plaintext gateway request even when its URL is unchanged.
 		withheld := false
 		if stored != nil && cfg.APIKey == "" {
-			if sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL) {
+			if sameLLMCredentialRoute(cfg, stored.Format, stored.BaseURL, stored.Proxy) {
 				// Trim like ConfigFrom does for form values: a key stored with
 				// surrounding whitespace runs fine in conversations (the runtime
 				// path re-trims) but would be sent raw here and fail auth.
@@ -1737,7 +1741,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			global := s.llmCfg
 			s.cfgMu.Unlock()
 			if global.APIKey != "" {
-				if sameLLMEndpoint(req.Provider, req.BaseURL, global.Provider(), global.BaseURL) {
+				if sameLLMCredentialRoute(cfg, global.Provider(), global.BaseURL, global.Proxy) {
 					cfg.APIKey = global.APIKey
 					if cfg.CustomHeaders == "" {
 						cfg.CustomHeaders = global.CustomHeaders
@@ -1750,7 +1754,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if cfg.APIKey == "" {
 			msg := "no API key provided"
 			if withheld {
-				msg = "no API key provided: the saved key is only sent to the endpoint it was saved for; enter the key to test a different base URL or provider"
+				msg = "no API key provided: the saved key is only sent through its saved endpoint and proxy; enter the key to test a different base URL, provider, or proxy"
 			}
 			writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 			return
@@ -1896,7 +1900,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -2148,6 +2152,14 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
 	applyTaskArchiveBlockerID(&dto, blocker)
+	// Best effort: a failed read leaves planning out, as when no row exists.
+	if t.Store != nil {
+		if progress, err := t.Store.PlanningProgress(r.Context()); err != nil {
+			log.Printf("[tasks] detail planning state query failed for %s: %v", t.ID, err)
+		} else {
+			dto.Planning = planningDTO(progress)
+		}
+	}
 	writeJSON(w, 200, dto)
 }
 
@@ -3808,7 +3820,16 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[traffic] stream info for %s: %v", id, err)
 	}
-	writeJSON(w, 200, map[string]any{"req": req, "resp": resp, "stream_count": count, "stream_kind": kind})
+	// The bodies alone do not say which exchange they belong to or when it was
+	// captured; the benchmark's R2 check needs both to credit a finding that
+	// references this exchange.
+	out := map[string]any{"req": req, "resp": resp, "stream_count": count, "stream_kind": kind}
+	if meta, merr := tr.Meta(id); merr == nil {
+		out["id"], out["ts"] = meta.ID, meta.TS
+	} else {
+		log.Printf("[traffic] metadata for %s: %v", id, merr)
+	}
+	writeJSON(w, 200, out)
 }
 
 // getTrafficStream returns one page of a WebSocket/SSE exchange's messages in
@@ -4728,14 +4749,28 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
+// cors answers browser preflight only for the console's own origin, plus the
+// loopback console that `next dev` serves on another port. The API previously
+// sent Access-Control-Allow-Origin: * on every response; with no
+// Allow-Credentials and a Content-Type-only allow-list that could not grant a
+// cross-origin session, but it was still the wrong default for an authenticated
+// API. The loopback exception only reflects a loopback Origin against a
+// loopback target, so a remote page cannot read the API through it.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(204)
-			return
+		origin := r.Header.Get("Origin")
+		allowed := origin != "" && (originMatchesRequest(r) || loopbackOrigin(r))
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(204)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

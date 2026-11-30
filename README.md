@@ -327,6 +327,9 @@ worker remains confined to the intent it claimed.
   for every call.
 - **MCP servers, skills, memory and a workspace**: extend the agent with remote tools and reusable
   prompt/playbook material.
+- **Optional Ghidra static analysis**: a self-hosted sidecar gives the agent `ghidra_*` tools to
+  decompile functions, extract strings and rank attack surface in native binaries; see
+  [`docs/ghidra.md`](docs/ghidra.md).
 - **Web search**: the agent's search tool uses Brave, Tavily or the opt-in Keenable backend,
   configured in **System → Settings** with the key encrypted at rest; search can also egress
   through its own proxy.
@@ -508,6 +511,23 @@ For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in 
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over
 `/message?sessionId=...`; configure the URL as `/sse` and send `Authorization: Bearer <token>`.
 
+### Optional: Ghidra static binary analysis
+
+An optional sidecar adds Ghidra's `analyzeHeadless` behind the built-in `ghidra_*` tools and the
+`ghidra` skill: upload a binary from the run directory, poll the analysis, then decompile functions,
+list strings and rank the attack surface. Binaries are analyzed, never executed.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ghidra.yml up -d
+```
+
+The opt-in overlay starts the digest-pinned `ghidra-headless-rest` image on an isolated
+`internal: true` Compose network (no host port, no outbound egress, `read_only`, `cap_drop: ALL`,
+`no-new-privileges`, `pids_limit`/`mem_limit`/`cpus`) and attaches `artex` to both `default` and
+`ghidra-internal` (`ARTEX_GHIDRA_URL=http://ghidra:9090`). Without the overlay nothing changes and
+the tools report that the service is not configured. See [`docs/ghidra.md`](docs/ghidra.md) for the
+trust boundary, tool list, resource use and troubleshooting.
+
 ### Option 3: prebuilt binaries (Releases)
 
 Download the zip for your platform from [Releases](https://github.com/BaaRai/ARTEX/releases). It
@@ -534,6 +554,8 @@ gh attestation verify <zip> --repo BaaRai/ARTEX   # built by this repository's r
 ```
 
 ### Option 4: build the single binary from source
+
+Requires Node.js >= 20.9 (Node 22 LTS recommended; the frontend uses Next.js 16) and Go. `./build.sh` checks the Node version up front.
 
 ```bash
 cd web && npm ci && npm run build:static && cd ..
@@ -603,7 +625,13 @@ bearer-token authentication. Enter the gateway's base URL (for example,
 in **Bearer token**. If required, enter static headers as one `Name: Value` per line
 in **Custom gateway headers**. ARTEX adds `/model/{model}/invoke` (or
 `/invoke-with-response-stream`), sends `anthropic_version: bedrock-2023-05-31`,
-and decodes Bedrock's binary event stream. Enter the model ID manually; this
+and decodes Bedrock's binary event stream. InvokeModel may return either an
+Anthropic message or an OpenAI chat completion (`choices[].message.content`,
+with reasoning in `message.reasoning`); ARTEX adapts the chat completion into
+the same message shape, including when it arrives as `chat.completion.chunk`
+frames. If the gateway rejects the Anthropic request body with HTTP 400, ARTEX
+retries once with an OpenAI chat-completion body and keeps that format for later
+requests. Enter the model ID manually; this
 gateway format does not have a model-list operation. The token and custom header
 values are encrypted in the database and are write-only in the UI. Editing the
 gateway URL requires re-entering the token, so saved credentials cannot be sent
