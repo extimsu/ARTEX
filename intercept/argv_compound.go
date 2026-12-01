@@ -12,16 +12,20 @@ import (
 // (for example, bash -c "bash -c ...") are re-parsed and walked.
 const argvMaxNestedPayloads = 3
 
-// argvMaxWrapperCandidates bounds option-disambiguation branching (for example
-// repeated ambiguous optional-value flags like xargs -l) so pathological input
-// cannot cause exponential work.
+// argvMaxWrapperCandidates bounds how many wrapped-command candidates option
+// disambiguation (for example repeated ambiguous optional-value flags like
+// xargs -l) yields. It only counts candidates that reach a command; the
+// walkers also visit each start index once, which is what keeps unknown
+// options from branching exponentially.
 const argvMaxWrapperCandidates = 8
 
 // callWord is one argument word of a *syntax.CallExpr for deny/ask matching.
 // Literal is true when the word contains no runtime expansion; Value holds the
-// unquoted text. AssignLike is true when the word begins with a literal
-// NAME= prefix (for example FOO=1 or FOO=$(id)), so wrappers like env and sudo
-// can skip environment assignments without skipping arbitrary opaque tokens.
+// unquoted text. AssignLike is true when any literal piece of the word
+// contains "=" (FOO=1, FOO=$(id), "FOO=$HOME", A-B=1, 1=2, =x), so the expanded
+// word does too and env takes it as an assignment: env accepts any word with
+// "=", not only a valid shell NAME=. sudo is narrower (see sudoAssign). An
+// opaque word without a literal "=" is not skipped.
 type callWord struct {
 	Value      string
 	Literal    bool
@@ -48,10 +52,26 @@ func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
 	if strings.TrimSpace(in.Command) == "" {
 		return false
 	}
-	return bashCommandMatchesArgv(tokens, in.Command, 0)
+	m := &argvMatcher{rule: tokens, tried: map[argvKey]bool{}}
+	return m.bashCommandMatchesArgv(in.Command, 0)
 }
 
-func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
+// argvMatcher carries one rule through a single match and remembers which
+// argument slices callMatchesArgv already tried. Nested wrappers reach the same
+// slice many ways (sudo -Z sudo -Z ... or sudo and env alternating, each level
+// trying its unknown options with and without a value), and trying each slice
+// once keeps that from branching exponentially.
+type argvMatcher struct {
+	rule  []string
+	tried map[argvKey]bool
+}
+
+type argvKey struct {
+	first    *callWord
+	n, depth int
+}
+
+func (m *argvMatcher) bashCommandMatchesArgv(command string, depth int) bool {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
 		return false
@@ -69,7 +89,7 @@ func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
 		for i, w := range call.Args {
 			words[i] = callWordOf(w)
 		}
-		if callMatchesArgv(rule, words, depth) {
+		if m.callMatchesArgv(words, depth) {
 			matched = true
 			return false
 		}
@@ -81,11 +101,17 @@ func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
 // callMatchesArgv checks a single call's argv against rule, stripping known
 // wrappers repeatedly and recursing into nested Bash payloads up to
 // argvMaxNestedPayloads deep.
-func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
+func (m *argvMatcher) callMatchesArgv(argv []callWord, depth int) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	if argvMatchesRulePrefix(rule, argv) {
+	// A slice seen before returned false: a match would have ended the walk.
+	key := argvKey{&argv[0], len(argv), depth}
+	if m.tried[key] {
+		return false
+	}
+	m.tried[key] = true
+	if argvMatchesRulePrefix(m.rule, argv) {
 		return true
 	}
 	if !argv[0].Literal || argv[0].Value == "" {
@@ -103,34 +129,35 @@ func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
 		if !ok {
 			return false
 		}
-		return bashCommandMatchesArgv(rule, payload, depth+1)
+		return m.bashCommandMatchesArgv(payload, depth+1)
 
 	case isShellWrapper(prog):
 		if depth >= argvMaxNestedPayloads {
 			return false
 		}
-		payload, ok := shellDashCPayload(rest)
-		if !ok {
-			return false
+		for _, payload := range shellDashCPayloads(rest) {
+			if m.bashCommandMatchesArgv(payload, depth+1) {
+				return true
+			}
 		}
-		return bashCommandMatchesArgv(rule, payload, depth+1)
+		return false
 
 	case prog == "env":
-		return envMatchesArgv(rule, rest, depth)
+		return m.envMatchesArgv(rest, depth)
 
 	case prog == "find":
-		return findExecMatches(rule, rest, depth)
+		return m.findExecMatches(rest, depth)
 
 	case prog == "flock":
-		return flockMatchesArgv(rule, rest, depth)
+		return m.flockMatchesArgv(rest, depth)
 
 	case prog == "parallel":
-		return parallelMatchesArgv(rule, rest, depth)
+		return m.parallelMatchesArgv(rest, depth)
 	}
 
 	for _, next := range stripOneWrapperCandidates(prog, rest) {
 		if len(next) > 0 && len(next) < len(argv) {
-			if callMatchesArgv(rule, next, depth) {
+			if m.callMatchesArgv(next, depth) {
 				return true
 			}
 		}
@@ -173,16 +200,15 @@ func callWordOf(w *syntax.Word) callWord {
 	if w == nil || len(w.Parts) == 0 {
 		return callWord{}
 	}
-	assignLike := false
-	if firstLit, ok := w.Parts[0].(*syntax.Lit); ok && hasAssignPrefix(firstLit.Value) {
-		assignLike = true
-	}
-
 	var sb strings.Builder
-	literal := true
+	literal, assignLike := true, false
+	piece := func(s string) {
+		assignLike = assignLike || strings.Contains(s, "=")
+	}
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
+			piece(p.Value)
 			s, ok := unescapeBareLit(p.Value)
 			if !ok {
 				literal = false
@@ -190,6 +216,7 @@ func callWordOf(w *syntax.Word) callWord {
 			}
 			sb.WriteString(s)
 		case *syntax.SglQuoted:
+			piece(p.Value)
 			if p.Dollar {
 				literal = false
 				continue
@@ -204,8 +231,9 @@ func callWordOf(w *syntax.Word) callWord {
 				lit, ok := q.(*syntax.Lit)
 				if !ok {
 					literal = false
-					break
+					continue
 				}
+				piece(lit.Value)
 				sb.WriteString(unescapeDblQuotedLit(lit.Value))
 			}
 		default:
@@ -215,11 +243,7 @@ func callWordOf(w *syntax.Word) callWord {
 	if !literal {
 		return callWord{Literal: false, AssignLike: assignLike}
 	}
-	val := sb.String()
-	if !assignLike && hasAssignPrefix(val) {
-		assignLike = true
-	}
-	return callWord{Value: val, Literal: true, AssignLike: assignLike}
+	return callWord{Value: sb.String(), Literal: true, AssignLike: assignLike}
 }
 
 func unescapeBareLit(s string) (string, bool) {
@@ -276,25 +300,6 @@ func unescapeDblQuotedLit(s string) string {
 	return sb.String()
 }
 
-func hasAssignPrefix(s string) bool {
-	eq := strings.IndexByte(s, '=')
-	if eq <= 0 {
-		return false
-	}
-	for i := 0; i < eq; i++ {
-		c := s[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
-}
-
 func isShellWrapper(prog string) bool {
 	switch prog {
 	case "sh", "bash", "zsh", "dash", "ksh", "fish":
@@ -303,110 +308,39 @@ func isShellWrapper(prog string) bool {
 	return false
 }
 
-// Known leading options of POSIX/Bash/Zsh/Dash/Ksh/Fish shells.
-// Short flags may appear with '-' or '+' (only '-c' enables command mode);
-// -o/+o and -O/+O take a single option-name value.
-const shellShortNoArg = "abBCdefhHiklmnpPrstuvxETLN"
-
-var (
-	shellLongNoArg = strSet(
-		"debugger", "dump-po-strings", "dump-strings", "interactive", "login",
-		"no-config", "noediting", "noprofile", "norc", "posix", "pretty-print",
-		"private", "restricted", "verbose",
-	)
-	shellLongArg = strSet("init-file", "rcfile")
-)
-
-// shellDashCPayload parses a shell's leading options (combined short clusters
-// containing c, -o/+o and -O/+O with a value, known long options, and --) and
-// returns the literal command string if -c (or --command) was given.
-// No -c (script/stdin mode), unknown options, or opaque options before -c
-// return ("", false).
-func shellDashCPayload(args []callWord) (string, bool) {
-	hasC := false
-	i := 0
-	for i < len(args) {
-		if !args[i].Literal {
-			return "", false
-		}
-		tok := args[i].Value
-		if tok == "--" || tok == "-" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "+") {
-			break
-		}
-		if strings.HasPrefix(tok, "--") {
-			name := tok[2:]
-			if eq := strings.IndexByte(name, '='); eq >= 0 {
-				flagName, val := name[:eq], name[eq+1:]
-				if flagName == "command" {
-					return val, true
-				}
-				if shellLongArg[flagName] {
-					i++
-					continue
-				}
-				return "", false
+// shellDashCPayloads returns every string a shell given these arguments might
+// run as a command. Shells disagree too much on option syntax to parse it
+// exactly (bash -rcfile and -oc pipefail, zsh --errexit, -c- and -F, +c, a lone
+// +, fish -C), so this over-approximates: after the first option word that
+// could turn on command mode (any option word containing c or C, such as -c,
+// +c, -lc, --command or fish -C/--init-command), every later literal word is a
+// candidate, and so is the value of any option word of the form --name=value.
+// Extra candidates can only add deny/ask matches. A literal -- or - before
+// that point ends the options, so no -c can follow (script mode). Like
+// every wrapper here, an opaque word before that point yields no payload.
+func shellDashCPayloads(args []callWord) []string {
+	var out []string
+	cmdMode := false
+	for _, a := range args {
+		switch {
+		case !a.Literal:
+			if !cmdMode {
+				return out
 			}
-			if name == "command" {
-				if i+1 >= len(args) || !args[i+1].Literal {
-					return "", false
-				}
-				return args[i+1].Value, true
+		case cmdMode:
+			out = append(out, a.Value)
+		case a.Value == "--" || a.Value == "-":
+			return out
+		case strings.HasPrefix(a.Value, "-") || strings.HasPrefix(a.Value, "+"):
+			if _, val, ok := strings.Cut(a.Value, "="); ok {
+				out = append(out, val)
 			}
-			if shellLongNoArg[name] {
-				i++
-				continue
+			if strings.ContainsAny(a.Value, "cC") {
+				cmdMode = true
 			}
-			if shellLongArg[name] {
-				if i+1 >= len(args) {
-					return "", false
-				}
-				i += 2
-				continue
-			}
-			return "", false
-		}
-
-		// Short option or combined short-option cluster starting with '-' or '+'.
-		sign := tok[0]
-		flags := tok[1:]
-		if flags == "" {
-			break
-		}
-		consumedNext := false
-		for j := 0; j < len(flags); j++ {
-			ch := flags[j]
-			switch {
-			case ch == 'c' && sign == '-':
-				hasC = true
-			case ch == 'o' || ch == 'O':
-				if j+1 < len(flags) {
-					j = len(flags)
-				} else {
-					if i+1 >= len(args) {
-						return "", false
-					}
-					consumedNext = true
-				}
-			case strings.IndexByte(shellShortNoArg, ch) >= 0:
-				continue
-			default:
-				return "", false
-			}
-		}
-		if consumedNext {
-			i += 2
-		} else {
-			i++
 		}
 	}
-	if !hasC || i >= len(args) || !args[i].Literal {
-		return "", false
-	}
-	return args[i].Value, true
+	return out
 }
 
 // evalPayload joins eval's arguments with spaces for re-parsing as Bash.
@@ -441,30 +375,32 @@ func evalPayload(args []callWord) (string, bool) {
 // value is re-parsed as a Bash line at depth+1), NAME=VALUE assignments, and
 // any trailing wrapped command. Unknown options are over-approximated (tried
 // as 0-arg and, when applicable, 1-arg) up to argvMaxWrapperCandidates.
-func envMatchesArgv(rule []string, args []callWord, depth int) bool {
+func (m *argvMatcher) envMatchesArgv(args []callWord, depth int) bool {
 	spec := wrapperSpecs["env"]
 	checkSplitString := func(val string) bool {
 		if depth >= argvMaxNestedPayloads || strings.TrimSpace(val) == "" {
 			return false
 		}
-		if bashCommandMatchesArgv(rule, val, depth+1) {
+		if m.bashCommandMatchesArgv(val, depth+1) {
 			return true
 		}
 		// If the split-string payload starts with env options (e.g. -i or -u),
 		// also evaluate it as an env invocation.
 		if strings.HasPrefix(strings.TrimSpace(val), "-") {
-			return bashCommandMatchesArgv(rule, "env "+val, depth+1)
+			return m.bashCommandMatchesArgv("env "+val, depth+1)
 		}
 		return false
 	}
 
 	candidates := 0
 	seenIdx := map[int]bool{}
+	visited := map[int]bool{} // each start index is walked once, or unknown options branch exponentially
 	var walk func(i int) bool
 	walk = func(i int) bool {
-		if candidates >= argvMaxWrapperCandidates {
+		if candidates >= argvMaxWrapperCandidates || visited[i] {
 			return false
 		}
+		visited[i] = true
 		for i < len(args) {
 			if !args[i].Literal {
 				if args[i].AssignLike {
@@ -590,7 +526,7 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 		}
 		seenIdx[i] = true
 		candidates++
-		return callMatchesArgv(rule, args[i:], depth)
+		return m.callMatchesArgv(args[i:], depth)
 	}
 	return walk(0)
 }
@@ -598,7 +534,7 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 // findExecMatches walks every -exec, -execdir, -ok, and -okdir clause inside a
 // find invocation (terminated by literal ";" or "+") and runs callMatchesArgv
 // on each wrapped command.
-func findExecMatches(rule []string, args []callWord, depth int) bool {
+func (m *argvMatcher) findExecMatches(args []callWord, depth int) bool {
 	for i := 0; i < len(args); i++ {
 		if !args[i].Literal {
 			continue
@@ -616,7 +552,7 @@ func findExecMatches(rule []string, args []callWord, depth int) bool {
 				end++
 			}
 			if terminated && end > start {
-				if callMatchesArgv(rule, args[start:end], depth) {
+				if m.callMatchesArgv(args[start:end], depth) {
 					return true
 				}
 				i = end
@@ -628,7 +564,7 @@ func findExecMatches(rule []string, args []callWord, depth int) bool {
 
 // flockMatchesArgv handles both "flock [opts] <file> <cmd...>" and
 // "flock [opts] <file> -c <cmd-string>" / "flock [opts] -c <cmd-string> <file>".
-func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
+func (m *argvMatcher) flockMatchesArgv(args []callWord, depth int) bool {
 	spec := wrapperSpecs["flock"]
 	i := 0
 	for i < len(args) {
@@ -648,7 +584,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 			if eq := strings.IndexByte(name, '='); eq >= 0 {
 				flagName, val := name[:eq], name[eq+1:]
 				if flagName == "command" {
-					if depth < argvMaxNestedPayloads && bashCommandMatchesArgv(rule, val, depth+1) {
+					if depth < argvMaxNestedPayloads && m.bashCommandMatchesArgv(val, depth+1) {
 						return true
 					}
 					i++
@@ -664,7 +600,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 				if i+1 >= len(args) {
 					return false
 				}
-				if depth < argvMaxNestedPayloads && args[i+1].Literal && bashCommandMatchesArgv(rule, args[i+1].Value, depth+1) {
+				if depth < argvMaxNestedPayloads && args[i+1].Literal && m.bashCommandMatchesArgv(args[i+1].Value, depth+1) {
 					return true
 				}
 				i += 2
@@ -691,7 +627,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 			switch {
 			case ch == 'c':
 				if j+1 < len(flags) {
-					if depth < argvMaxNestedPayloads && bashCommandMatchesArgv(rule, flags[j+1:], depth+1) {
+					if depth < argvMaxNestedPayloads && m.bashCommandMatchesArgv(flags[j+1:], depth+1) {
 						return true
 					}
 					j = len(flags)
@@ -699,7 +635,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 					if i+1 >= len(args) {
 						return false
 					}
-					if depth < argvMaxNestedPayloads && args[i+1].Literal && bashCommandMatchesArgv(rule, args[i+1].Value, depth+1) {
+					if depth < argvMaxNestedPayloads && args[i+1].Literal && m.bashCommandMatchesArgv(args[i+1].Value, depth+1) {
 						return true
 					}
 					consumedNext = true
@@ -739,24 +675,24 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 		tok := args[i].Value
 		if tok == "-c" || tok == "--command" {
 			if i+1 < len(args) && args[i+1].Literal && depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, args[i+1].Value, depth+1)
+				return m.bashCommandMatchesArgv(args[i+1].Value, depth+1)
 			}
 			return false
 		}
 		if strings.HasPrefix(tok, "--command=") {
 			if depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, strings.TrimPrefix(tok, "--command="), depth+1)
+				return m.bashCommandMatchesArgv(strings.TrimPrefix(tok, "--command="), depth+1)
 			}
 			return false
 		}
 		if strings.HasPrefix(tok, "-c") && len(tok) > 2 {
 			if depth < argvMaxNestedPayloads {
-				return bashCommandMatchesArgv(rule, tok[2:], depth+1)
+				return m.bashCommandMatchesArgv(tok[2:], depth+1)
 			}
 			return false
 		}
 	}
-	return callMatchesArgv(rule, args[i:], depth)
+	return m.callMatchesArgv(args[i:], depth)
 }
 
 // parallelMatchesArgv strips parallel's leading options, stops before GNU
@@ -770,7 +706,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 //
 // Note: "parallel -a FILE" / "--arg-file FILE" and "parallel :::: FILE" read
 // command lines from a file that the matcher does not read.
-func parallelMatchesArgv(rule []string, args []callWord, depth int) bool {
+func (m *argvMatcher) parallelMatchesArgv(args []callWord, depth int) bool {
 	isParallelSep := func(w callWord) bool {
 		return w.Literal && (w.Value == ":::" || w.Value == ":::+" || w.Value == "::::" || w.Value == "::::+")
 	}
@@ -792,18 +728,18 @@ func parallelMatchesArgv(rule []string, args []callWord, depth int) bool {
 					if isParallelSep(arg) {
 						break
 					}
-					if arg.Literal && bashCommandMatchesArgv(rule, arg.Value, depth+1) {
+					if arg.Literal && m.bashCommandMatchesArgv(arg.Value, depth+1) {
 						return true
 					}
 				}
 			}
 			continue
 		}
-		if callMatchesArgv(rule, cmd, depth) {
+		if m.callMatchesArgv(cmd, depth) {
 			return true
 		}
 		if len(cmd) == 1 && cmd[0].Literal && depth < argvMaxNestedPayloads {
-			if bashCommandMatchesArgv(rule, cmd[0].Value, depth+1) {
+			if m.bashCommandMatchesArgv(cmd[0].Value, depth+1) {
 				return true
 			}
 		}
@@ -828,7 +764,7 @@ type wrapperSpec struct {
 	stopLong     map[string]bool // --flag indicating a non-executing mode (skip unwrapping)
 	allowBareMin bool            // treat bare "-" as a no-arg option
 	allowNumFlag bool            // treat -<digits> as a no-arg option (nice -10)
-	skipAssigns  bool            // skip NAME=VALUE tokens after options (env, sudo)
+	skipAssigns  bool            // skip VAR=value words among the options (sudo; env has its own walker)
 	posBeforeCmd int             // required positional arguments before the wrapped command
 }
 
@@ -848,7 +784,6 @@ var wrapperSpecs = map[string]wrapperSpec{
 		longArg:      strSet("unset", "chdir", "argv0"),
 		longOptVal:   strSet("block-signal", "default-signal", "ignore-signal"),
 		allowBareMin: true,
-		skipAssigns:  true,
 	},
 	"command": {
 		shortNoArg: "p",
@@ -983,16 +918,20 @@ func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
 	}
 	var out [][]callWord
 	seenIdx := map[int]bool{}
+	visited := map[int]bool{} // each start index is walked once, or unknown options branch exponentially
 	var walk func(i int)
 	walk = func(i int) {
-		if len(out) >= argvMaxWrapperCandidates {
+		if len(out) >= argvMaxWrapperCandidates || visited[i] {
 			return
 		}
+		visited[i] = true
 		for i < len(args) {
+			// sudo stores a VAR=value word and resumes option parsing after it.
+			if spec.skipAssigns && sudoAssign(args[i]) {
+				i++
+				continue
+			}
 			if !args[i].Literal {
-				if spec.skipAssigns && args[i].AssignLike {
-					break
-				}
 				return
 			}
 			tok := args[i].Value
@@ -1108,11 +1047,6 @@ func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
 			}
 		}
 
-		if spec.skipAssigns {
-			for i < len(args) && args[i].AssignLike {
-				i++
-			}
-		}
 		if spec.posBeforeCmd > 0 {
 			if i+spec.posBeforeCmd > len(args) {
 				return
@@ -1127,6 +1061,13 @@ func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
 	}
 	walk(0)
 	return out
+}
+
+// sudoAssign reports whether sudo takes w as a VAR=value word. sudo's is_envar
+// also requires that the word not start with "/" or "=", so sudo /a=b/nmap
+// runs /a=b/nmap; env, by contrast, takes any word containing "=".
+func sudoAssign(w callWord) bool {
+	return w.AssignLike && (!w.Literal || !strings.ContainsAny(w.Value[:1], "/="))
 }
 
 func optAmbMayConsume(prog string, next callWord) bool {
