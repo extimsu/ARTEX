@@ -69,3 +69,6 @@ benchmark-results/
 
 # repowise index / tooling cache
 .repowise/
+
+# local Copilot instructions
+.github/copilot-instructions.md
