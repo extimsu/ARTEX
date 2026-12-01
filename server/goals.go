@@ -159,7 +159,10 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("a terminal task cannot be resumed")
 		}
-		if !lifecycle.Paused {
+		// Accept exactly what resolvedTaskStatus shows as paused: the sandbox
+		// fail-closed paths pause only the Engine, never the persisted flag, and
+		// such a task must stay resumable instead of stuck on "Paused".
+		if !lifecycle.Paused && (lifecycle.Queued || !s.engine.IsPaused(t.ID)) {
 			return false, fmt.Errorf("only a paused task can be resumed")
 		}
 		mode = s.resumeAdmissionMode(t)
