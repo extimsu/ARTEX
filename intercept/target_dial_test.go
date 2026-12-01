@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -533,5 +535,372 @@ func TestPinUsedRecordsEffectiveNameOnly(t *testing.T) {
 	g.passes("pinned", g.fetch(appURL))
 	if got := g.store.outcomes(); len(got) != 1 || got[0] != "allowed/pin_match" || !g.store.logged[0].Audit.Targets[0].NameOnlyEffective {
 		t.Fatalf("rows %v, target %+v; want a name-only first use", got, g.store.logged[0].Audit.Targets[0])
+	}
+}
+
+// IsTargetBlocked recognises a refusal of the gate, also wrapped by net/http,
+// and nothing else.
+func TestIsTargetBlocked(t *testing.T) {
+	de := &dialError{code: TargetRuleBlocked, target: "app.example.com:443", reason: "blocked"}
+	for _, err := range []error{de, fmt.Errorf("dial: %w", de), &url.Error{Op: "Get", URL: "http://app.example.com/", Err: de}} {
+		if code, ok := IsTargetBlocked(err); !ok || code != TargetRuleBlocked {
+			t.Errorf("IsTargetBlocked(%v) = %q %v, want %s", err, code, ok, TargetRuleBlocked)
+		}
+	}
+	for _, err := range []error{nil, errors.New("connection refused"), &net.OpError{Op: "dial", Err: errors.New("refused")}} {
+		if code, ok := IsTargetBlocked(err); ok {
+			t.Errorf("IsTargetBlocked(%v) = %q, want not a gate refusal", err, code)
+		}
+	}
+}
+
+// The dial key accepts one host:port of the right network only: another
+// network, a range, an empty host, a missing, zero or out-of-range port are
+// refused. Accepted forms normalise like the TCP key.
+func TestDialAddressRefusesMalformed(t *testing.T) {
+	for _, tc := range []struct {
+		network, addr string
+		udp           bool
+	}{
+		{"udp", "app.example.com:53", false},
+		{"tcp", "app.example.com:53", true},
+		{"udp", "10.0.0.0/8:53", true},
+		{"udp", ":53", true},
+		{"udp", "app.example.com", true},
+		{"udp", "app.example.com:0", true},
+		{"udp", "app.example.com:65536", true},
+		{"udp", "app.example.com:domain", true},
+	} {
+		read := addrTarget
+		if tc.udp {
+			read = addrTargetUDP
+		}
+		if got, err := read(tc.network, tc.addr); err == nil {
+			t.Errorf("%s %s (udp=%v): %+v, want an error", tc.network, tc.addr, tc.udp, got)
+		}
+	}
+	for addr, want := range map[string]Target{
+		"2130706433:53":         {Kind: TargetIP, Host: "127.0.0.1", Port: 53},
+		"[::ffff:192.0.2.1]:53": {Kind: TargetIP, Host: "192.0.2.1", Port: 53},
+		"App.Example.COM.:53":   {Kind: TargetDomain, Host: "app.example.com", Port: 53},
+	} {
+		if got, err := addrTargetUDP("udp4", addr); err != nil || got != want {
+			t.Errorf("%s: %+v %v, want %+v", addr, got, err, want)
+		}
+	}
+}
+
+// A scope whose gate is off and that carries no interceptor dials as received.
+func TestPinnedDialGateOffWithoutInterceptor(t *testing.T) {
+	srv, _, _ := pinnedServer(t, "plain")
+	ctx := WithTargetScope(context.Background(), TargetScope{TaskID: "7", Enabled: func() bool { return false }})
+	conn, err := PinnedDialer("WebFetch", true)(ctx, "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("gate off, no interceptor: %v", err)
+	}
+	conn.Close()
+}
+
+// The reason of a request raised at the dial names the addresses of a name,
+// and an IP literal on its own.
+func TestNotCoveredReasons(t *testing.T) {
+	scope := TargetScope{TaskID: "7"}
+	ip := TargetRequest{Host: "198.51.100.7", Port: 443, Kind: TargetIP, ResolvedIPs: []string{"198.51.100.7"}}
+	if got, want := notCovered(ip, scope), "198.51.100.7 is not approved for task 7"; got != want {
+		t.Errorf("IP literal: %q, want %q", got, want)
+	}
+	name := target("app.example.com", 443, "203.0.113.7", "203.0.113.8")
+	if got, want := notCovered(name, scope), "app.example.com resolves to 203.0.113.7, 203.0.113.8 and is not approved for task 7"; got != want {
+		t.Errorf("name: %q, want %q", got, want)
+	}
+}
+
+// socksGate is a dial gate with global block rules on a name, an address and a
+// range, and names that resolve on either side of them.
+func socksGate(t *testing.T) (*gateFixture, *dialRecorder) {
+	t.Helper()
+	g, rec := dialGate(t)
+	g.store.rules = []db.AssetInterceptRule{
+		{Enabled: true, Kind: "exact_domain", Pattern: "blocked.example"},
+		{Enabled: true, Kind: "exact_ip", Pattern: "203.0.113.66"},
+		{Enabled: true, Kind: "cidr", Pattern: "198.51.100.0/24"},
+	}
+	g.res.set("app.example.com", "203.0.113.7")
+	g.res.set("rebind.example", "198.51.100.9")
+	g.res.set("mixed.example", "203.0.113.7", "198.51.100.9")
+	g.res.set("dual.example", "2001:db8::1", "203.0.113.7")
+	g.res.set("v6only.example", "2001:db8::1")
+	g.res.mu.Lock()
+	g.res.errs["gone.example"] = errors.New("no such host")
+	g.res.mu.Unlock()
+	return g, rec
+}
+
+// socksBlocked are hosts socksGate blocks: by name before any lookup, by an
+// address the lookup returns, and as an IP literal in dotted, decimal, hex and
+// IPv4-mapped IPv6 form, or inside a blocked range.
+var socksBlocked = []struct {
+	host    string
+	lookups int
+}{
+	{"blocked.example", 0},
+	{"Blocked.Example.", 0},
+	{"rebind.example", 1},
+	{"mixed.example", 1},
+	{"203.0.113.66", 0},
+	{"3405803842", 0},
+	{"0xcb007142", 0},
+	{"[::ffff:203.0.113.66]", 0},
+	{"198.51.100.200", 0},
+}
+
+// Without an enabled scope DialSOCKS5 still enforces the global asset block
+// rules, whatever form names the target, and dials nothing for a blocked one.
+// An allowed name is dialled at the address it was checked on, never by name.
+func TestDialSOCKS5GlobalBlockRules(t *testing.T) {
+	gateOff := WithTargetScope(context.Background(), TargetScope{TaskID: "7", Enabled: func() bool { return false }})
+	for name, ctx := range map[string]context.Context{"no scope": context.Background(), "gate off": gateOff} {
+		for _, tc := range socksBlocked {
+			g, rec := socksGate(t)
+			_, err := g.ic.DialSOCKS5(ctx, "tcp", tc.host+":443")
+			if code, ok := IsTargetBlocked(err); !ok || code != TargetRuleBlocked {
+				t.Errorf("%s, %s: %v, want %s", name, tc.host, err, TargetRuleBlocked)
+			}
+			if n := g.res.total(); n != tc.lookups || len(rec.calls()) != 0 {
+				t.Errorf("%s, %s: %d lookups, dialled %v; want %d lookups and no dial", name, tc.host, n, rec.calls(), tc.lookups)
+			}
+		}
+	}
+	g, rec := socksGate(t)
+	srv, _, port := pinnedServer(t, "socks")
+	rec.route("203.0.113.7:"+port, srv.Listener.Addr().String())
+	conn, err := g.ic.DialSOCKS5(context.Background(), "tcp", "app.example.com:"+port)
+	if err != nil {
+		t.Fatalf("allowed name: %v", err)
+	}
+	conn.Close()
+	if got := rec.calls(); !slices.Equal(got, []string{"203.0.113.7:" + port}) {
+		t.Fatalf("dialled %v, want the checked address only", got)
+	}
+}
+
+// DialSOCKS5 fails closed when it cannot decide (an unreadable address,
+// network or rule list, a failed lookup, no address of the asked family) and
+// dials nothing. A nil interceptor, or one without a store, dials as received.
+func TestDialSOCKS5FailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setup         func(g *gateFixture)
+		network, addr string
+		code          string // "" = any error that is not a dial
+	}{
+		{"address", nil, "tcp", "app.example.com", TargetGateUnavailable},
+		{"network", nil, "udp", "app.example.com:443", TargetGateUnavailable},
+		{"range", nil, "tcp", "10.0.0.0/8:443", TargetGateUnavailable},
+		{"rules", func(g *gateFixture) { g.store.fail["BlockRules"] = errors.New("down") }, "tcp", "app.example.com:443", TargetGateUnavailable},
+		{"lookup", nil, "tcp", "gone.example:443", ""},
+		{"no IPv4 for tcp4", nil, "tcp4", "v6only.example:443", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, rec := socksGate(t)
+			if tc.setup != nil {
+				tc.setup(g)
+			}
+			_, err := g.ic.DialSOCKS5(context.Background(), tc.network, tc.addr)
+			if err == nil {
+				t.Fatal("dial succeeded")
+			}
+			if code, _ := IsTargetBlocked(err); tc.code != "" && code != tc.code {
+				t.Fatalf("dial: %v, want %s", err, tc.code)
+			}
+			if got := rec.calls(); len(got) != 0 {
+				t.Fatalf("dialled %v", got)
+			}
+		})
+	}
+
+	srv, _, _ := pinnedServer(t, "raw")
+	addr := srv.Listener.Addr().String()
+	conn, err := (*Interceptor)(nil).DialSOCKS5(context.Background(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("nil interceptor: %v", err)
+	}
+	conn.Close()
+	g, rec := socksGate(t)
+	g.ic.targets = nil
+	if conn, err = g.ic.DialSOCKS5(context.Background(), "tcp", addr); err != nil {
+		t.Fatalf("no store: %v", err)
+	}
+	conn.Close()
+	if got := rec.calls(); !slices.Equal(got, []string{addr}) || g.res.total() != 0 {
+		t.Fatalf("dialled %v after %d lookups, want the address as received", got, g.res.total())
+	}
+}
+
+// With an enabled scope DialSOCKS5 is the pinned dial of the gate: a pinned
+// name is dialled at its checked address, a block rule wins over a pin, and
+// both decisions are logged as socks5 calls.
+func TestDialSOCKS5ScopedUsesTheGate(t *testing.T) {
+	g, rec := socksGate(t)
+	srv, _, port := pinnedServer(t, "pinned")
+	rec.route("203.0.113.7:"+port, srv.Listener.Addr().String())
+	g.pin("app.example.com", atoiPort(t, port), "203.0.113.7")
+	g.pin("mixed.example", 443, "203.0.113.7", "198.51.100.9")
+	conn, err := g.ic.DialSOCKS5(g.ctx(), "tcp", "app.example.com:"+port)
+	if err != nil {
+		t.Fatalf("pinned: %v", err)
+	}
+	conn.Close()
+	if _, err := g.ic.DialSOCKS5(g.ctx(), "tcp", "mixed.example:443"); err == nil || !strings.Contains(err.Error(), TargetRuleBlocked) {
+		t.Fatalf("blocked under a pin: %v", err)
+	}
+	if got := rec.calls(); !slices.Equal(got, []string{"203.0.113.7:" + port}) {
+		t.Fatalf("dialled %v", got)
+	}
+	if got := g.store.outcomes(); !slices.Equal(got, []string{"allowed/pin_match", "denied/rule_blocked"}) || g.store.logged[1].ToolName != "socks5" {
+		t.Fatalf("rows %v (tool %q)", got, g.store.logged[len(g.store.logged)-1].ToolName)
+	}
+}
+
+// ResolveUDP4 applies the same global block rules to a datagram and returns
+// the first IPv4 address it checked; a target with no IPv4 address, a failed
+// lookup or an unreadable rule list returns none. A nil interceptor, or one
+// without a store, resolves as before.
+func TestResolveUDP4GlobalBlockRules(t *testing.T) {
+	for _, tc := range socksBlocked {
+		g, _ := socksGate(t)
+		got, err := g.ic.ResolveUDP4(context.Background(), tc.host+":53")
+		if code, ok := IsTargetBlocked(err); !ok || code != TargetRuleBlocked || got != nil {
+			t.Errorf("%s: %v %v, want %s", tc.host, got, err, TargetRuleBlocked)
+		}
+		if n := g.res.total(); n != tc.lookups {
+			t.Errorf("%s: %d lookups, want %d", tc.host, n, tc.lookups)
+		}
+	}
+	g, _ := socksGate(t)
+	for addr, want := range map[string]string{
+		"dual.example:53":  "203.0.113.7:53",
+		"203.0.113.7:53":   "203.0.113.7:53",
+		"2130706433:53":    "127.0.0.1:53",
+		"app.example.com.": "",
+	} {
+		got, err := g.ic.ResolveUDP4(context.Background(), addr)
+		if want == "" {
+			if code, _ := IsTargetBlocked(err); code != TargetGateUnavailable {
+				t.Errorf("%s: %v %v, want %s", addr, got, err, TargetGateUnavailable)
+			}
+			continue
+		}
+		if err != nil || got.String() != want {
+			t.Errorf("%s: %v %v, want %s", addr, got, err, want)
+		}
+	}
+	for _, addr := range []string{"v6only.example:53", "[2001:db8::1]:53", "gone.example:53"} {
+		if got, err := g.ic.ResolveUDP4(context.Background(), addr); err == nil {
+			t.Errorf("%s: %v, want no address", addr, got)
+		}
+	}
+	g.store.fail["BlockRules"] = errors.New("down")
+	if _, err := g.ic.ResolveUDP4(context.Background(), "203.0.113.7:53"); !strings.Contains(fmt.Sprint(err), TargetGateUnavailable) {
+		t.Errorf("unreadable rules: %v", err)
+	}
+
+	got, err := (*Interceptor)(nil).ResolveUDP4(context.Background(), "192.0.2.1:53")
+	if err != nil || got.String() != "192.0.2.1:53" {
+		t.Errorf("nil interceptor: %v %v", got, err)
+	}
+	g, _ = socksGate(t)
+	g.ic.targets = nil
+	if got, err := g.ic.ResolveUDP4(context.Background(), "192.0.2.1:53"); err != nil || got.String() != "192.0.2.1:53" || g.res.total() != 0 {
+		t.Errorf("no store: %v %v", got, err)
+	}
+}
+
+// PinnedUDP4Resolver decides like PinnedDialer: a scoped client without a
+// scope, or a gated scope without an interceptor, fails closed. With the gate
+// off the interceptor's global block rules still apply.
+func TestPinnedUDP4ResolverGate(t *testing.T) {
+	g, _ := socksGate(t)
+	resolve := PinnedUDP4Resolver("socks5-udp", true)
+	bg := context.Background()
+	if _, err := resolve(bg, "192.0.2.1:53"); !strings.Contains(fmt.Sprint(err), TargetGateUnavailable) {
+		t.Errorf("scoped client without a scope: %v", err)
+	}
+	if got, err := PinnedUDP4Resolver("socks5-udp", false)(bg, "192.0.2.1:53"); err != nil || got.String() != "192.0.2.1:53" {
+		t.Errorf("unscoped client: %v %v", got, err)
+	}
+	off := TargetScope{TaskID: "7", Enabled: func() bool { return false }, Interceptor: g.ic}
+	if _, err := resolve(WithTargetScope(bg, off), "203.0.113.66:53"); !strings.Contains(fmt.Sprint(err), TargetRuleBlocked) {
+		t.Errorf("gate off: %v, want the global block rule", err)
+	}
+	off.Interceptor = nil
+	if got, err := resolve(WithTargetScope(bg, off), "192.0.2.1:53"); err != nil || got.String() != "192.0.2.1:53" {
+		t.Errorf("gate off without an interceptor: %v %v", got, err)
+	}
+	on := g.scope
+	on.Interceptor = nil
+	if _, err := resolve(WithTargetScope(bg, on), "192.0.2.1:53"); !strings.Contains(fmt.Sprint(err), TargetGateUnavailable) {
+		t.Errorf("gate on without an interceptor: %v", err)
+	}
+}
+
+// With the gate on a datagram is checked like a connection: a pinned name
+// resolves to its checked IPv4 address and a derived exemption as written; a
+// block rule, a failed lookup, an unreadable address or a pinned IPv6-only
+// target returns no address. Each decision is a socks5-udp row.
+func TestPinnedUDP4ResolverScoped(t *testing.T) {
+	g, _ := socksGate(t)
+	g.pin("dual.example", 53, "2001:db8::1", "203.0.113.7")
+	g.pin("mixed.example", 0, "203.0.113.7", "198.51.100.9")
+	g.pin("gone.example", 53, "203.0.113.8")
+	g.pin("2001:db8::5", 53, "2001:db8::5")
+	g.ic.SetDerivedExemptions(func() []string { return []string{"http://192.0.2.10:5353"} })
+	resolve := PinnedUDP4Resolver("socks5-udp", true)
+	for addr, want := range map[string]string{"dual.example:53": "203.0.113.7:53", "192.0.2.10:5353": "192.0.2.10:5353"} {
+		if got, err := resolve(g.ctx(), addr); err != nil || got.String() != want {
+			t.Errorf("%s: %v %v, want %s", addr, got, err, want)
+		}
+	}
+	for _, tc := range []struct{ addr, code string }{
+		{"mixed.example:53", TargetRuleBlocked},
+		{"gone.example:53", TargetResolveFailed},
+		{"dual.example", TargetGateUnavailable},
+		{"[2001:db8::5]:53", ""},
+	} {
+		got, err := resolve(g.ctx(), tc.addr)
+		code, _ := IsTargetBlocked(err)
+		if err == nil || got != nil || code != tc.code {
+			t.Errorf("%s: %v %v, want no address and code %q", tc.addr, got, err, tc.code)
+		}
+	}
+	want := []string{"allowed/pin_match", "allowed/exempt", "denied/rule_blocked", "denied/resolve_failed", "denied/gate_unavailable", "allowed/pin_match"}
+	got := g.store.outcomes()
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("rows %v, want %v", got, want)
+	}
+	for _, r := range g.store.logged {
+		if r.ToolName != "socks5-udp" {
+			t.Fatalf("row of tool %q, want socks5-udp", r.ToolName)
+		}
+	}
+}
+
+// resolvePlainUDP4 accepts an IPv4 destination (also IPv4-mapped) and refuses
+// an IPv6 one, a missing port and a port outside 1-65535.
+func TestResolvePlainUDP4(t *testing.T) {
+	for addr, want := range map[string]string{
+		"192.0.2.1:53":          "192.0.2.1:53",
+		"[::ffff:192.0.2.1]:53": "192.0.2.1:53",
+	} {
+		if got, err := resolvePlainUDP4(context.Background(), addr); err != nil || got.String() != want {
+			t.Errorf("%s: %v %v, want %s", addr, got, err, want)
+		}
+	}
+	for _, addr := range []string{"[2001:db8::1]:53", "192.0.2.1", "192.0.2.1:0", "192.0.2.1:65536", "192.0.2.1:domain"} {
+		if got, err := resolvePlainUDP4(context.Background(), addr); err == nil {
+			t.Errorf("%s: %v, want an error", addr, got)
+		}
 	}
 }
