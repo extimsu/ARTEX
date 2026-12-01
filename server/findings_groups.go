@@ -161,7 +161,10 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	queued, err := s.admitTask(t, "resume")
+	// Forced admission: a manual deepen is an explicit operator request that must
+	// run now, not starve in the concurrency FIFO behind this task's own autonomous
+	// subtasks. It still queues only when the task has no runnable LLM.
+	queued, err := s.admitTaskForced(t, "resume")
 	if err != nil {
 		if rollbackErr := t.Store.DiscardOpenIntent(intentID); rollbackErr != nil {
 			err = errors.Join(err, fmt.Errorf("discard follow-up intent %d: %w", intentID, rollbackErr))

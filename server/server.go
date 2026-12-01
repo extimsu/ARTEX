@@ -1462,7 +1462,9 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "intent is not in a rerunnable state (only blocked/exhausted/stopped can be rerun)")
 		return
 	}
-	queued, err := s.admitTask(t, "resume")
+	// Forced admission: an explicit rerun must run now, not starve in the
+	// concurrency FIFO behind this task's own subtasks (see admitTaskForced).
+	queued, err := s.admitTaskForced(t, "resume")
 	if err != nil {
 		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
 			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
@@ -1506,7 +1508,9 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	}
 	queued := false
 	if n > 0 {
-		queued, err = s.admitTask(t, "resume")
+		// Forced admission: an explicit batch rerun must run now, not starve in the
+		// concurrency FIFO behind this task's own subtasks (see admitTaskForced).
+		queued, err = s.admitTaskForced(t, "resume")
 		if err != nil {
 			rollbackErrors := make([]string, 0)
 			for _, intent := range before {

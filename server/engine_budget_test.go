@@ -229,7 +229,7 @@ func TestReviveGuardsPreventTimeoutSettlingAndBudgetLoops(t *testing.T) {
 		}
 		task := &Task{ID: "101", Status: "timeout"}
 		s := newTestServer(task)
-		if _, err := s.admitTaskWhen(task, "resume", false, true); err == nil || !strings.Contains(err.Error(), "timed out") {
+		if _, err := s.admitTaskWhen(task, "resume", false, true, false); err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("agent revival of timed-out task = %v, want timed-out refusal", err)
 		}
 		s.reviveTaskFromAgent(task)
@@ -248,7 +248,7 @@ func TestReviveGuardsPreventTimeoutSettlingAndBudgetLoops(t *testing.T) {
 		if _, err := s.admitTask(task, "resume"); err == nil || !strings.Contains(err.Error(), "settling") {
 			t.Fatalf("admitTask during in-flight settle = %v, want settling refusal", err)
 		}
-		if _, err := s.admitTaskWhen(task, "resume", false, true); err == nil || !strings.Contains(err.Error(), "settling") {
+		if _, err := s.admitTaskWhen(task, "resume", false, true, false); err == nil || !strings.Contains(err.Error(), "settling") {
 			t.Fatalf("agent revival during in-flight settle = %v, want settling refusal", err)
 		}
 		if !s.engine.isSettling(task.ID) {
@@ -269,7 +269,7 @@ func TestReviveGuardsPreventTimeoutSettlingAndBudgetLoops(t *testing.T) {
 			if _, err := s.admitTask(task, "resume"); err == nil || !strings.Contains(err.Error(), "budget is exhausted") {
 				t.Fatalf("admitTask on budget-exhausted %s task = %v, want budget exhaustion refusal", status, err)
 			}
-			if _, err := s.admitTaskWhen(task, "resume", false, true); err == nil {
+			if _, err := s.admitTaskWhen(task, "resume", false, true, false); err == nil {
 				t.Fatalf("agent revival on budget-exhausted %s task succeeded, want refusal", status)
 			}
 			if got := s.engine.budgetFor(task.ID); got != l {
