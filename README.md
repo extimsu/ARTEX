@@ -287,7 +287,10 @@ worker remains confined to the intent it claimed.
 - **Budgets**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a whole task (planner and
   workers); `ARTEX_INTENT_BUDGET_TOKENS` / `ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Near the
   limit the task enters a forced wrap-up; a worker is not started when the remaining budget cannot
-  cover it. Spend already in `llm_usage` is restored after a restart. A task that is already inside
+  cover it. A normal planner round is only started when the remaining budget covers the planner
+  estimate and the next worker; past the task budget plus the reserve the final goal judgment is
+  skipped, so an over-budget task cannot spend more. Spend already in `llm_usage` is restored
+  after a restart. A task that is already inside
   the wrap-up reserve only has that reserve left, so the revived run wraps up instead of starting
   another worker. The per-worker cost estimate starts again from the defaults (50,000 tokens and
   10 turns) until a worker finishes in this process.
@@ -603,7 +606,7 @@ runtime supports it.
 "LLM Configuration" page, which can also add a local Ollama server as a keyless provider (format
 "Ollama", default base URL `http://127.0.0.1:11434/v1`). Optional:
 `ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock-gateway`), `ARTEX_LLM_MODEL`,
-`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`.
+`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`. The model list and the connection test only reach public addresses; to test a local server, add its exact `host:port` to `ARTEX_LLM_PRIVATE_ENDPOINTS` (comma-separated, for example `host.docker.internal:11434`).
 
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append
@@ -672,6 +675,13 @@ every case.
 The **Target noise** card in System settings sets the profile at runtime (no restart) and shows the
 per-host counters; once saved, that setting takes precedence over `ARTEX_NOISE_PROFILE`.
 
+**DNS enrichment egress (own boundary)**: the async enrichment engine queries DNS directly, not
+through the recording proxy, so a configured HTTP proxy neither carries nor hides those lookups.
+`ARTEX_DNS_RESOLVERS` selects the resolvers: unset uses the deployment's `/etc/resolv.conf`,
+`off` disables DNS enrichment, and a comma-separated list of `IP`, `IP:port` or `host:port`
+entries restricts it to those resolvers. Without a usable resolver, enrichment stays disabled
+instead of falling back to a public resolver.
+
 **Scanner User-Agent (opt-in per task)** adds a stable ARTEX User-Agent to supported
 target requests so defenders can correlate them with an approved assessment. See the
 [configuration and WAF triage guide](docs/scanner-user-agent.md).
@@ -688,11 +698,17 @@ started when the remaining task budget cannot cover its estimated cost (the aver
 workers, else 50,000 tokens and 10 turns). Near the wrap-up reserve (the larger of 5% and 20,000
 tokens, and 2 turns) the task enters a forced wrap-up: the planner writes a summary and final goal
 judgment, and workers may only write back. The task then ends `done` if its goals are met, else
-`timeout`. Practical floor: below 50,000 tokens no worker starts; 50,000-70,000 typically gives one
+`timeout`. A normal planner round is only started when the remaining budget covers the planner
+estimate and the next worker's; once spend exceeds the task budget plus the reserve, the final
+planner round is skipped and the task settles without a final goal judgment (`timeout`).
+Practical floor: below 50,000 tokens no worker starts; 50,000-70,000 typically gives one
 worker then wrap-up; pick well above 70,000 for real exploration. Planner, worker, judge, and
 compactor rows in `llm_usage` are counted back into the cap when a ledger is created, including
 after a restart and after a revived run drops its ledger. A restored task already inside the
 wrap-up reserve does not get another worker: only that reserve remains, and the run wraps up.
+Automatic revival from agent tools (`set_goals`, `add_intent`) refuses timed-out, settling and
+budget-exhausted tasks; an operator resume from the console or the chat still works while no run
+budget is exhausted.
 Chat, goal decomposition, and side questions are stored on the same task and are not counted.
 The per-worker average is not restored (usage rows have no run boundary), so the estimate starts
 from the defaults until a worker finishes in this process.
@@ -1178,12 +1194,34 @@ using this project means you have read, understood and agreed to all of the abov
 > development, set `ARTEX_SANDBOX=off` (logs a loud startup banner and writes
 > `sandbox=off` into each task's event log).
 
-Launch with the sandbox overlay:
+The runner, worker and proxy services are part of `docker-compose.yml` and the
+GHCR compose file. `install.sh` and `update.sh` generate `ARTEX_RUNNER_TOKEN` and
+build the three images:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.sandbox.yml --profile build-only build
-docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+./install.sh          # first install
+./update.sh           # existing checkout
 ```
+
+Manual, from a source checkout:
+
+```bash
+# Put ARTEX_RUNNER_TOKEN=$(openssl rand -hex 32) in .env once.
+docker compose build artex artex-runner
+docker compose --profile build-only build artex-worker artex-egress-proxy
+docker compose up -d
+```
+
+From the published images:
+
+```bash
+# ARTEX_RUNNER_TOKEN must be set in .env.
+docker compose -f docker-compose.ghcr.yml --profile build-only pull
+docker compose -f docker-compose.ghcr.yml up -d
+```
+
+`docker-compose.sandbox.yml` remains as a compatibility overlay for existing
+commands; it is no longer required.
 
 See [`docs/SANDBOX.md`](docs/SANDBOX.md) for the runner API, per-task internal
 network, HTTP/SOCKS5 egress allowlist proxy, and security boundary.
