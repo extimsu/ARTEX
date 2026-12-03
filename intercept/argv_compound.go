@@ -422,8 +422,7 @@ func (m *argvMatcher) envMatchesArgv(args []callWord, depth int) bool {
 			}
 			if strings.HasPrefix(tok, "--") {
 				name := tok[2:]
-				if eq := strings.IndexByte(name, '='); eq >= 0 {
-					flagName, val := name[:eq], name[eq+1:]
+				if flagName, val, ok := strings.Cut(name, "="); ok {
 					if flagName == "split-string" && checkSplitString(val) {
 						return true
 					}
@@ -581,8 +580,7 @@ func (m *argvMatcher) flockMatchesArgv(args []callWord, depth int) bool {
 		}
 		if strings.HasPrefix(tok, "--") {
 			name := tok[2:]
-			if eq := strings.IndexByte(name, '='); eq >= 0 {
-				flagName, val := name[:eq], name[eq+1:]
+			if flagName, val, ok := strings.Cut(name, "="); ok {
 				if flagName == "command" {
 					if depth < argvMaxNestedPayloads && m.bashCommandMatchesArgv(val, depth+1) {
 						return true
@@ -679,9 +677,9 @@ func (m *argvMatcher) flockMatchesArgv(args []callWord, depth int) bool {
 			}
 			return false
 		}
-		if strings.HasPrefix(tok, "--command=") {
+		if after, ok := strings.CutPrefix(tok, "--command="); ok {
 			if depth < argvMaxNestedPayloads {
-				return m.bashCommandMatchesArgv(strings.TrimPrefix(tok, "--command="), depth+1)
+				return m.bashCommandMatchesArgv(after, depth+1)
 			}
 			return false
 		}
@@ -951,8 +949,7 @@ func stripOneWrapperCandidates(prog string, args []callWord) [][]callWord {
 			}
 			if strings.HasPrefix(tok, "--") {
 				name := tok[2:]
-				if eq := strings.IndexByte(name, '='); eq >= 0 {
-					flagName := name[:eq]
+				if flagName, _, ok := strings.Cut(name, "="); ok {
 					if spec.stopLong[flagName] {
 						return
 					}
