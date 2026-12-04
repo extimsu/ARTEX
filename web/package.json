@@ -30,7 +30,8 @@
     "test:chat-mentions": "node --test src/lib/chat-mentions.test.mjs",
     "test:format": "node --test src/lib/format.test.mjs",
     "test:http-href": "node --test src/lib/http-href.test.mjs",
-    "test:lib": "node --import ./scripts/register-alias.mjs --test src/lib/company-scope.test.mjs src/lib/status.test.mjs src/lib/task-assets.test.mjs src/lib/chat-send-mode.test.mjs src/lib/side-questions.test.mjs src/lib/local-storage.client.test.mjs src/lib/cookie.client.test.mjs src/lib/preferences/theme-utils.test.mjs"
+    "test:lib": "node --import ./scripts/register-alias.mjs --test src/lib/company-scope.test.mjs src/lib/status.test.mjs src/lib/task-assets.test.mjs src/lib/chat-send-mode.test.mjs src/lib/side-questions.test.mjs src/lib/local-storage.client.test.mjs src/lib/cookie.client.test.mjs src/lib/preferences/theme-utils.test.mjs",
+    "test:markdown": "node --import ./scripts/register-alias.mjs --test src/components/markdown.test.mjs"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": ["biome check --write --no-errors-on-unmatched"]
