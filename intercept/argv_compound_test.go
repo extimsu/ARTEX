@@ -61,6 +61,8 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		// sudo runs a word starting with / or = as the command, even with "=" in it.
 		{"sudo command path containing equals", "sudo /tmp/a=b/nmap -p 80 x"},
 		{"sudo command starting with equals", "sudo =x/nmap -p 80 x"},
+		// A leading expansion may start the word with "/", and sudo runs /...=/nmap.
+		{"sudo assignment-like word that may start with a slash", `sudo "$D=/nmap" -p 80 x`},
 		// sudo resumes option parsing after a VAR=value word.
 		{"sudo assign then option with value", "sudo FOO=1 -u root nmap -p 80 x"},
 		{"sudo assign then --", "sudo FOO=1 -- nmap -p 80 x"},
@@ -211,11 +213,12 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"sudo -l list", "sudo -l nmap"},
 		{"sudo -e edit", "sudo -e nmap"},
 		{"env no command", "env FOO=1"},
+		{"env quoted assignment then another command", `env "FOO=$HOME" ls`},
+		{"sudo quoted assignment then another command", `sudo "FOO=$HOME" ls`},
 		{"ionice pid mode", "ionice -p 1234"},
 		{"taskset pid mode", "taskset -p 1234"},
 		{"chrt pid mode", "chrt -p 1234"},
 		{"xargs -l echo nmap does not match nmap", "xargs -l echo nmap"},
-		{"shell opaque option before -c", "bash $OPT -c 'nmap -p 80 x'"},
 		{"shell script mode with -x", "bash -x nmap"},
 		{"shell script file", "bash nmap"},
 		{"shell -- before -c treats -c as script", "bash -- -c 'nmap -p 80 x'"},
@@ -228,9 +231,6 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"parallel :::+ separator", "parallel :::+ nmap"},
 		{"chroot without command", "chroot /"},
 		{"busybox list mode", "busybox --list"},
-		{"eval opaque leading arg", "eval $CMD nmap"},
-		{"opaque command token", "$CMD -p 80 x"},
-		{"nested payload depth 4 exceeds limit", `bash -c "sh -c \"bash -c 'eval \\\"nmap -p 80 x\\\"'\""`},
 		{"unparsable single quote", "nmap 'unterminated"},
 		{"unparsable subst", "nmap $("},
 		{"empty command", ""},
@@ -241,6 +241,36 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 			t.Run(action+"/nomatch/"+tc.name, func(t *testing.T) {
 				if dec, ok := matchSingleArgvRule(action, `["nmap"]`, "Bash", bashInput(tc.cmd)); ok {
 					t.Errorf("%s [\"nmap\"] on %q unexpectedly matched: %+v", action, tc.cmd, dec)
+				}
+			})
+		}
+	}
+
+	// A program word, payload or option built at run time, or a payload nested
+	// past the limit, may run nmap: the rule asks, and a deny rule's ask
+	// times out to deny.
+	nmapMayMatch := []struct {
+		name string
+		cmd  string
+	}{
+		{"shell opaque option before -c", "bash $OPT -c 'nmap -p 80 x'"},
+		{"eval opaque leading arg", "eval $CMD nmap"},
+		{"opaque command token", "$CMD -p 80 x"},
+		{"shell --command without its payload", "fish --command"},
+		// An unquoted expansion may split the word: X="nmap -p" runs nmap.
+		{"env assignment that may split into the command", "env $X=1"},
+		{"sudo assignment that may split into the command", "sudo $X=1"},
+		{"env unknown options past the candidate cap", "env -Z a -Z b -Z c -Z d -Z e -Z f -Z g -Z h -Z i nmap"},
+		{"sudo unknown options past the candidate cap", "sudo -Z a -Z b -Z c -Z d -Z e -Z f -Z g -Z h -Z i nmap"},
+		{"nested payload depth 4 exceeds limit", `bash -c "sh -c \"bash -c 'eval \\\"nmap -p 80 x\\\"'\""`},
+	}
+
+	for _, action := range []string{"deny", "ask"} {
+		for _, tc := range nmapMayMatch {
+			t.Run(action+"/maymatch/"+tc.name, func(t *testing.T) {
+				dec, ok := matchSingleArgvRule(action, `["nmap"]`, "Bash", bashInput(tc.cmd))
+				if !ok || dec.Action != "ask" || (action == "deny" && dec.TimeoutAction != "deny") {
+					t.Errorf("%s [\"nmap\"] on %q: got (%+v, %v), want an ask", action, tc.cmd, dec, ok)
 				}
 			})
 		}
@@ -262,7 +292,7 @@ func TestArgvDenyMultiTokenAndPathRules(t *testing.T) {
 		{"git config path qualified with flag", `["git","config"]`, "/usr/bin/git config --list", true},
 		{"git config via command", `["git","config"]`, "command git config --list", true},
 		{"git config via sudo", `["git","config"]`, "sudo git config user.name foo", true},
-		{"git config opaque subcommand", `["git","config"]`, "git $SUB --list", false},
+		{"git config opaque subcommand may match", `["git","config"]`, "git $SUB --list", true},
 		{"git status does not match git config", `["git","config"]`, "git status", false},
 		{"exact path rule matches exact path", `["/usr/bin/nmap"]`, "/usr/bin/nmap -p 80 x", true},
 		{"exact path rule does not match bare name", `["/usr/bin/nmap"]`, "nmap -p 80 x", false},
@@ -318,7 +348,7 @@ func TestArgvPathologicalCommandsStayFast(t *testing.T) {
 		{"shell payload after many words", "bash -" + strings.Repeat("o", n) + "c" + strings.Repeat(" a", n) + " 'nmap -p 80 x'", true},
 		{"env unknown options", "env" + strings.Repeat(" -Z", 2000) + " true", false},
 		{"sudo unknown options", "sudo" + strings.Repeat(" -Z", 2000) + " true", false},
-		{"sudo unknown options and words", strings.Repeat("sudo -Z ", 1000) + "true", false},
+		{"sudo unknown options and words", strings.Repeat("sudo -Z ", 1000) + "true", true}, // past the step budget: a possible match
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -500,7 +530,6 @@ func TestArgvDenyOptionAndQuotingEdges(t *testing.T) {
 		{"shell --rcfile=", "", "bash --rcfile=/dev/null -c 'nmap -p 80 x'", true},
 		{"shell unknown --opt=val", "", "bash --bogus=1 -c 'nmap -p 80 x'", true},
 		{"shell --command separate", "", "fish --command 'nmap -p 80 x'", true},
-		{"shell --command at end", "", "fish --command", false},
 		{"shell --rcfile at end", "", "bash --rcfile", false},
 		{"shell -o at end", "", "bash -o", false},
 		{"shell attached -o value", "", "zsh -oerrexit -c 'nmap -p 80 x'", true},
@@ -527,7 +556,6 @@ func TestArgvDenyOptionAndQuotingEdges(t *testing.T) {
 		{"env -u at end", "", "env -u", false},
 		{"env unknown short option with a value", "", "env -Z val nmap -p 80 x", true},
 		{"env quoted assignment name", "", "env 'FOO'=1 nmap -p 80 x", true},
-		{"env unknown options past the candidate cap", "", "env -Z a -Z b -Z c -Z d -Z e -Z f -Z g -Z h -Z i nmap", false},
 		// find
 		{"find opaque start path", "", `find $DIR -exec nmap -p 80 {} \;`, true},
 		// flock
@@ -566,7 +594,6 @@ func TestArgvDenyOptionAndQuotingEdges(t *testing.T) {
 		{"sudo unknown short option with a value", "", "sudo -Z val nmap -p 80 x", true},
 		{"sudo assignment with expansion", "", "sudo FOO=$(id) nmap -p 80 x", true},
 		{"sudo --preserve-env=", "", "sudo --preserve-env=PATH nmap -p 80 x", true},
-		{"sudo unknown options past the candidate cap", "", "sudo -Z a -Z b -Z c -Z d -Z e -Z f -Z g -Z h -Z i nmap", false},
 		{"taskset --pid=", "", "taskset --pid=1234", false},
 		{"xargs -e attached", "", "xargs -eEOF nmap -p 80", true},
 		{"xargs -e bare", "", "xargs -e nmap -p 80", true},
