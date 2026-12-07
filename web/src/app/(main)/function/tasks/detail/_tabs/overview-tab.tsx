@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -28,10 +29,16 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { intlLocale, t } from "@/i18n";
-import { api } from "@/lib/api";
-import { formatTokens } from "@/lib/format";
+import { api, type TaskEgressView } from "@/lib/api";
+import { formatBytes, formatShortDateTime, formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
+import {
+  egressEntryKey,
+  egressRecentLimit,
+  newestFirstEgressEntries,
+  olderEgressEntriesHidden,
+} from "@/lib/task-egress-view";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -163,21 +170,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const startEditGoal = (g: TaskGoal) => {
-    dispatch({ type: "goalEditStarted", goal: g });
-  };
-
-  const cancelEditGoal = () => {
-    dispatch({ type: "goalEditCancelled" });
-  };
-
   const saveEditGoal = async (g: TaskGoal) => {
     const text = editText.trim();
     if (!text) return;
     dispatch({ type: "request/started", key: "goals" });
     try {
       await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined);
-      cancelEditGoal();
+      dispatch({ type: "goalEditCancelled" });
       await loadGoals();
     } catch (e) {
       dispatch({ type: "request/failed", key: "goals", error: e instanceof Error ? e.message : t("Failed to save") });
@@ -223,21 +222,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const startEditConstraint = (c: TaskConstraint) => {
-    dispatch({ type: "constraintEditStarted", constraint: c });
-  };
-
-  const cancelEditConstraint = () => {
-    dispatch({ type: "constraintEditCancelled" });
-  };
-
   const saveEditConstraint = async (c: TaskConstraint) => {
     const text = editConText.trim();
     if (!text) return;
     dispatch({ type: "request/started", key: "constraints" });
     try {
       await api.updateConstraint(taskId, c.id, text, editConKind);
-      cancelEditConstraint();
+      dispatch({ type: "constraintEditCancelled" });
       await loadConstraints();
     } catch (e) {
       dispatch({
@@ -283,31 +274,29 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const markRerun = (key: string, on: boolean) => dispatch({ type: "rerunMarked", key, on });
-
   // Re-run one: set back to open (optimistic local state update, 3s poll as backstop); a worker re-claims it and runs from scratch.
   const rerunOne = async (id: string) => {
-    markRerun(id, true);
+    dispatch({ type: "rerunMarked", key: id, on: true });
     try {
       await api.rerunIntent(taskId, id);
       dispatch({ type: "intentRerun", id });
     } catch {
       // Ignore failures: the next poll still shows blocked and the user can click again
     } finally {
-      markRerun(id, false);
+      dispatch({ type: "rerunMarked", key: id, on: false });
     }
   };
 
   // Re-run all of this task's blocked intents in bulk.
   const rerunAll = async () => {
-    markRerun("__all__", true);
+    dispatch({ type: "rerunMarked", key: "__all__", on: true });
     try {
       await api.rerunBlocked(taskId);
       dispatch({ type: "blockedIntentsRerun" });
     } catch {
       // ignore
     } finally {
-      markRerun("__all__", false);
+      dispatch({ type: "rerunMarked", key: "__all__", on: false });
     }
   };
 
@@ -468,7 +457,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditGoal(g);
-                        if (e.key === "Escape") cancelEditGoal();
+                        if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
                       }}
                       disabled={goalBusy}
                       autoFocus
@@ -480,7 +469,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       onChange={(e) => dispatch({ type: "goalEditorChanged", patch: { vulnclass: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditGoal(g);
-                        if (e.key === "Escape") cancelEditGoal();
+                        if (e.key === "Escape") dispatch({ type: "goalEditCancelled" });
                       }}
                       disabled={goalBusy}
                     />
@@ -498,7 +487,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
                       disabled={goalBusy}
-                      onClick={cancelEditGoal}
+                      onClick={() => dispatch({ type: "goalEditCancelled" })}
                     >
                       <XIcon className="size-3.5" />
                     </Button>
@@ -517,7 +506,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
                       disabled={goalBusy}
-                      onClick={() => startEditGoal(g)}
+                      onClick={() => dispatch({ type: "goalEditStarted", goal: g })}
                     >
                       <PencilIcon className="size-3.5" />
                     </Button>
@@ -616,7 +605,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       onChange={(e) => dispatch({ type: "constraintEditorChanged", patch: { text: e.target.value } })}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") void saveEditConstraint(c);
-                        if (e.key === "Escape") cancelEditConstraint();
+                        if (e.key === "Escape") dispatch({ type: "constraintEditCancelled" });
                       }}
                       disabled={conBusy}
                       autoFocus
@@ -635,7 +624,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
                       disabled={conBusy}
-                      onClick={cancelEditConstraint}
+                      onClick={() => dispatch({ type: "constraintEditCancelled" })}
                     >
                       <XIcon className="size-3.5" />
                     </Button>
@@ -657,7 +646,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
                       disabled={conBusy}
-                      onClick={() => startEditConstraint(c)}
+                      onClick={() => dispatch({ type: "constraintEditStarted", constraint: c })}
                     >
                       <PencilIcon className="size-3.5" />
                     </Button>
@@ -813,13 +802,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* Test scope: coverage denominator (coverage scope, not enforced); can be edited manually. */}
+      {/* Test scope: coverage denominator (only approved entries grant egress); can be edited manually. */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Test scope")}
             <span className="text-muted-foreground text-xs font-normal">
-              {t("(coverage scope, not enforced, {count} in total)", { count: scope.length })}
+              {t("(coverage scope; only approved entries grant worker egress, {count} in total)", {
+                count: scope.length,
+              })}
             </span>
           </CardTitle>
         </CardHeader>
@@ -903,6 +894,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
+      {/* Egress: what the per-task proxy enforces and its recent decisions */}
+      <TaskEgressCard taskId={taskId} />
       {/* Heartbeat */}
       <Card>
         <CardHeader>
@@ -1071,6 +1064,134 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   );
 }
 
+function egressDecisionVariant(decision: string) {
+  if (decision === "deny") return "destructive" as const;
+  if (decision === "error") return "secondary" as const;
+  return "default" as const;
+}
+
+// TaskEgressCard shows what the per-task egress proxy actually enforces (the allowlist it was started
+// with) and what it decided lately, so an operator can tell a blocked host from an unapproved one.
+// Read-only; no polling — refresh re-reads on demand.
+function TaskEgressCard({ taskId }: { taskId: string }) {
+  const [view, setView] = React.useState<TaskEgressView | null>(null);
+  const [err, setErr] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  // Switching between two task details keeps this card mounted, so a response must not land on the
+  // task shown now; the request counter drops a response a newer read has superseded.
+  const taskIdRef = React.useRef(taskId);
+  taskIdRef.current = taskId;
+  const requestRef = React.useRef(0);
+
+  const load = React.useCallback(async () => {
+    const request = ++requestRef.current;
+    setBusy(true);
+    setErr("");
+    try {
+      const next = await api.taskEgress(taskId);
+      if (taskIdRef.current !== taskId || requestRef.current !== request) return;
+      setView(next);
+    } catch (e) {
+      if (taskIdRef.current !== taskId || requestRef.current !== request) return;
+      setErr((e as Error).message);
+    } finally {
+      if (taskIdRef.current === taskId && requestRef.current === request) setBusy(false);
+    }
+  }, [taskId]);
+
+  React.useEffect(() => {
+    setView(null);
+    void load();
+  }, [load]);
+
+  // Until the first answer arrives, every field is unknown: rendering defaults here would warn about an
+  // empty allowlist and a missing audit file that the response has not denied yet.
+  if (!view && !err) return null;
+
+  const domains = view?.domains ?? [];
+  const cidrs = view?.cidrs ?? [];
+  const allowRuleCount = view?.allow_rule_count ?? 0;
+  // Newest first, whether the backend appended the entries oldest- or
+  // newest-first. The notice below also fires when this cap hides entries the
+  // response still carries, so a slice of 11 to 100 is not silently truncated.
+  const allEntries = view?.entries ?? [];
+  const recent = newestFirstEgressEntries(allEntries, egressRecentLimit);
+  const olderHidden = olderEgressEntriesHidden(allEntries.length, recent.length, Boolean(view?.entries_truncated));
+
+  return (
+    <Card>
+      <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Task egress")}
+          {view?.sandbox_mode ? <Badge variant="secondary">{view.sandbox_mode}</Badge> : null}
+        </CardTitle>
+        <Button size="icon-xs" variant="ghost" aria-label={t("Refresh")} disabled={busy} onClick={() => void load()}>
+          <RefreshCwIcon className={busy ? "animate-spin" : undefined} />
+        </Button>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {err ? <p className="text-xs text-red-500">{err}</p> : null}
+        {view?.scope_error ? <p className="text-xs text-amber-600 dark:text-amber-400">{view.scope_error}</p> : null}
+
+        <div className="flex flex-col gap-1.5">
+          <div className="text-muted-foreground text-xs">{t("Enforced allowlist")}</div>
+          {domains.length + cidrs.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {[...domains, ...cidrs].map((value) => (
+                <Badge key={value} variant="outline" className="font-mono">
+                  {value}
+                </Badge>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              {t("The allowlist is empty: the proxy denies every connection until an operator approves task scope.")}
+            </p>
+          )}
+          {allowRuleCount > 0 ? (
+            <p className="text-muted-foreground text-xs">
+              {t("Task allow rules also grant egress: {count}.", { count: allowRuleCount })}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="text-muted-foreground text-xs">
+          {view?.audit_written ? (
+            <span>
+              {formatBytes(view.audit_size)} ·{" "}
+              {view.audit_mtime ? new Date(view.audit_mtime).toLocaleString(intlLocale) : "—"} ·{" "}
+              {t("decisions from egress.jsonl")}
+            </span>
+          ) : (
+            <span>{t("The per-task audit file is not being written yet.")}</span>
+          )}
+        </div>
+
+        {recent.length > 0 ? (
+          <div className="flex flex-col gap-1">
+            {recent.map((entry, i) => (
+              <div
+                key={egressEntryKey(i, entry)}
+                className="flex items-center gap-2 rounded-md border px-2 py-1 text-xs"
+              >
+                <span className="min-w-0 flex-1 truncate font-mono">
+                  {entry.host}:{entry.port}
+                </span>
+                <Badge variant={egressDecisionVariant(entry.decision)}>{entry.decision}</Badge>
+                <span className="text-muted-foreground truncate font-mono">{entry.resolved_ip}</span>
+                <span className="text-muted-foreground shrink-0">{formatShortDateTime(entry.ts)}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-muted-foreground text-xs">{t("No decisions recorded yet.")}</p>
+        )}
+        {olderHidden ? <p className="text-muted-foreground text-xs">{t("Older entries are not shown.")}</p> : null}
+      </CardContent>
+    </Card>
+  );
+}
+
 const TASK_RULE_KIND_OPTIONS: { value: AssetInterceptKind; label: string; placeholder: string }[] = [
   { value: "exact_domain", label: t("Domain (exact)"), placeholder: "example.gov.cn" },
   { value: "exact_ip", label: t("IP (exact)"), placeholder: "203.0.113.10" },
@@ -1190,10 +1311,6 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       // previous task must not leave the next task's form disabled.
       dispatch({ type: "request/finished", key: "save" });
     }
-  }
-
-  function startEdit(r: AssetInterceptRule) {
-    dispatch({ type: "editStarted", rule: r });
   }
 
   async function saveEdit(r: AssetInterceptRule) {
@@ -1437,7 +1554,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     variant="ghost"
                     className="h-6 shrink-0 px-1.5"
                     disabled={busy}
-                    onClick={() => startEdit(r)}
+                    onClick={() => dispatch({ type: "editStarted", rule: r })}
                   >
                     <PencilIcon className="size-3.5" />
                   </Button>
