@@ -241,6 +241,7 @@ jobs:
       - run: npm run test:http-href
       - run: npm run test:lib
       - run: npm run test:markdown
+      - run: npm run test:scroll-to-bottom
       - run: npm run build:static
 
   python:
