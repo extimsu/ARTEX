@@ -64,6 +64,9 @@ func buildBackend() (sandbox.Backend, error) {
 			sock = strings.TrimPrefix(dh, "unix://")
 		}
 		log.Printf("[runner] backend=docker socket=%s", sock)
+		if strings.TrimSpace(os.Getenv(sandbox.EnvRawEgress)) == "1" {
+			log.Printf("[runner] WARNING: %s=1 — workers get CAP_NET_RAW, no-new-privileges off, and a routed network; the sandbox network isolation is reduced", sandbox.EnvRawEgress)
+		}
 		return sandbox.NewDockerBackend(sandbox.DockerConfig{
 			SocketPath:        sock,
 			MCPProfiles:       profiles,
@@ -76,6 +79,7 @@ func buildBackend() (sandbox.Backend, error) {
 			TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
 			EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
 			TaskDNS:           parseDNSList(os.Getenv("ARTEX_TASK_DNS")),
+			RawEgress:         strings.TrimSpace(os.Getenv(sandbox.EnvRawEgress)) == "1",
 		}), nil
 	case sandbox.BackendKubernetes:
 		cfg, err := sandbox.KubeConfigFromEnv()
