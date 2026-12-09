@@ -229,3 +229,57 @@ func TestBatchControlRefusesResumePlanning(t *testing.T) {
 		t.Fatalf("batch resume_planning: %d %s, want 400", rec.Code, rec.Body.String())
 	}
 }
+
+// A sandbox fail-closed pause sets only the Engine flag. The list shows such a
+// task as paused, so resume must accept it. Needs PostgreSQL (ARTEX_PG_DSN).
+func TestResumeEngineOnlyPausedTask(t *testing.T) {
+	g := newGateServer(t)
+	task := g.newTask(t, db.TaskCreateOptions{})
+	t.Cleanup(func() { g.s.engine.StopTask(task.ID) })
+	if err := g.m.SetTaskStatus(task.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	g.s.engine.Pause(task.ID, agent.AbortPausedByOrchestrator)
+	if got := g.s.resolvedTaskStatus(task); got != "paused" || task.lifecycleSnapshot().Paused {
+		t.Fatalf("setup: status=%q lifecycle=%+v, want engine-only pause", got, task.lifecycleSnapshot())
+	}
+	code, body := g.do(t, "POST", "/api/tasks/"+task.ID+"/control", `{"action":"resume"}`)
+	if code != 200 {
+		t.Fatalf("resume engine-only paused task: %d %v, want 200", code, body)
+	}
+	if g.s.engine.IsPaused(task.ID) {
+		t.Fatal("engine still paused after resume")
+	}
+}
+
+// Resume still refuses a task that nothing paused, and a queued task that is
+// paused only in the Engine (the queue owns that hold, not resume). Needs
+// PostgreSQL (ARTEX_PG_DSN).
+func TestResumeRefusesUnpausedOrQueuedTask(t *testing.T) {
+	g := newGateServer(t)
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, task *Task)
+	}{
+		{"running, not paused", func(t *testing.T, task *Task) {}},
+		{"queued, engine paused", func(t *testing.T, task *Task) {
+			if err := g.m.EnqueueTask(task.ID, "resume"); err != nil {
+				t.Fatal(err)
+			}
+			g.s.engine.Pause(task.ID, agent.AbortPausedByOrchestrator)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := g.newTask(t, db.TaskCreateOptions{})
+			t.Cleanup(func() { g.s.engine.StopTask(task.ID) })
+			if err := g.m.SetTaskStatus(task.ID, "running"); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, task)
+			code, body := g.do(t, "POST", "/api/tasks/"+task.ID+"/control", `{"action":"resume"}`)
+			if code != 409 || body["error"] != "only a paused task can be resumed" {
+				t.Fatalf("resume: %d %v, want 409 'only a paused task can be resumed'", code, body)
+			}
+		})
+	}
+}

@@ -39,12 +39,14 @@ import { setVisibleInterval } from "@/lib/polling";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { CachePolicyPreview } from "./_components/cache-policy-preview";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
 import {
   createProfileSheetState,
   type ProfileForm,
   type ProfileFormat,
+  profileAffinityModes,
   profileSheetReducer,
 } from "./_state/profile-sheet.reducer";
 
@@ -82,6 +84,114 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   ollama: t("Only selectable for the openai format. Ollama's field name is fixed as max_tokens."),
 };
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
+// Provider templates (ported from ScopeWeaver's docs/llm-providers.md, provider docs checked 2026-10/11).
+// A template only fills form fields on a new profile; nothing is saved, activated or requested.
+// Empty thinking/effort/max_tokens_field = not sent / default. Output cap 16384, context 0 = 200K default.
+type ProfileTemplate = {
+  label: string;
+  format: ProfileFormat;
+  base_url: string;
+  model: string;
+  thinking: string;
+  effort: string;
+  max_tokens_field: string;
+  session_header_key?: string;
+};
+const PROFILE_TEMPLATES: Record<string, ProfileTemplate> = {
+  "zai-general": {
+    label: "Z.ai GLM-5.3 · General API",
+    format: "openai",
+    base_url: "https://api.z.ai/api/paas/v4",
+    model: "glm-5.3",
+    thinking: "enabled",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  // Z.ai limits Coding Plan to its listed tools; use only with Z.ai's authorization.
+  "zai-coding": {
+    label: "Z.ai GLM-5.3 · Coding Plan (reference)",
+    format: "openai",
+    base_url: "https://api.z.ai/api/coding/paas/v4",
+    model: "glm-5.3",
+    thinking: "enabled",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  deepseek: {
+    label: "DeepSeek (economy)",
+    format: "openai",
+    base_url: "https://api.deepseek.com",
+    model: "deepseek-flash",
+    thinking: "",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  claude: {
+    label: "Anthropic Claude (economy)",
+    format: "anthropic",
+    base_url: "https://api.anthropic.com",
+    model: "claude-haiku-5-5",
+    thinking: "disabled",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  openai: {
+    label: "OpenAI (economy)",
+    format: "openai-responses",
+    base_url: "https://api.openai.com/v1",
+    model: "gpt-6-luna",
+    thinking: "",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  qwen: {
+    label: "Alibaba Qwen · international (economy)",
+    format: "openai",
+    base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    model: "qwen3.8-flash",
+    thinking: "",
+    effort: "low",
+    max_tokens_field: "max_completion_tokens",
+  },
+  kimi: {
+    label: "Moonshot Kimi (economy)",
+    format: "openai",
+    base_url: "https://api.moonshot.ai/v1",
+    model: "kimi-k3",
+    thinking: "",
+    effort: "low",
+    max_tokens_field: "max_completion_tokens",
+  },
+  openrouter: {
+    label: "OpenRouter (economy)",
+    format: "openai",
+    base_url: "https://openrouter.ai/api/v1",
+    model: "deepseek/deepseek-v4.1-flash",
+    thinking: "",
+    effort: "low",
+    max_tokens_field: "",
+  },
+  // The gateway answers 400 MissingSessionID without this header.
+  "opencode-go": {
+    label: "OpenCode Go · glm-5.3-flash",
+    format: "openai",
+    base_url: "https://opencode.ai/zen/go/v1",
+    model: "glm-5.3-flash",
+    thinking: "",
+    effort: "max",
+    max_tokens_field: "",
+    session_header_key: "x-opencode-session",
+  },
+  "cheaper-inference": {
+    label: "Cheaper Inference · gpt-5.4-mini",
+    format: "openai",
+    base_url: "https://api.cheaperinference.com/v1",
+    model: "gpt-5.4-mini",
+    thinking: "",
+    effort: "",
+    max_tokens_field: "max_completion_tokens",
+  },
+};
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "low", label: "low" },
@@ -371,6 +481,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     streaming: profile?.streaming ?? true,
     maxTokens: String(profile?.max_tokens ?? 0),
     maxTokensField: fromStore(profile?.max_tokens_field),
+    ...profileAffinityModes(profile),
     sessionHeaderKey: profile?.session_header_key ?? "",
     userAgent: profile?.user_agent ?? "",
     customHeaders: "",
@@ -414,6 +525,9 @@ function ProfileSheet({
     streaming,
     maxTokens,
     maxTokensField,
+    sessionHeaderMode,
+    sessionRecoveryMode,
+    promptCacheKeyMode,
     sessionHeaderKey,
     userAgent,
     customHeaders,
@@ -426,12 +540,37 @@ function ProfileSheet({
   const loadingModels = state.requests.models.pending;
   const setField = (patch: Partial<Omit<ProfileForm, "customHeaders" | "clearCustomHeaders">>) =>
     dispatch({ type: "formFieldChanged", patch });
+  const [template, setTemplate] = React.useState(""); // chosen provider template (create form only); "" = none
+
+  // Fill the form from a template. Name, proxy, rates, prices and retry are kept. The entered key is
+  // cleared: it belongs to the previous endpoint and must not be sent to the template's provider.
+  function applyTemplate(id: string) {
+    const tpl = PROFILE_TEMPLATES[id];
+    if (!tpl) return;
+    setTemplate(id);
+    dispatch({
+      type: "templateApplied",
+      patch: {
+        format: tpl.format,
+        baseUrl: tpl.base_url,
+        model: tpl.model,
+        thinkingType: fromStore(tpl.thinking),
+        effort: fromStore(tpl.effort),
+        maxTokensField: fromStore(tpl.max_tokens_field),
+        maxTokens: "16384",
+        cw: "0",
+        apiKey: "",
+        ...(tpl.session_header_key ? { sessionHeaderKey: tpl.session_header_key } : {}),
+      },
+    });
+  }
 
   // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
   // the drawer is a clean start, leaving no leftovers from the previous profile.
   React.useEffect(() => {
     if (!open) return;
     dispatch({ type: "opened", form: profileFormOf(profile), keyHint: profile?.api_key_hint ?? "" });
+    setTemplate("");
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
@@ -483,13 +622,30 @@ function ProfileSheet({
         customHeaders,
         // Test with the output-cap key the profile would actually send (OpenAI reasoning models reject max_tokens).
         format === "openai" ? toStore(maxTokensField) : "",
+        {
+          session_header_mode: sessionHeaderMode,
+          session_recovery_mode: sessionRecoveryMode,
+          prompt_cache_key_mode: promptCacheKeyMode,
+        },
       );
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
         toast.success(
           t("Connected · {latency}ms · {model}", { latency: r.latency_ms ?? "?", model: r.model ?? model }),
           {
-            description: r.reply ? t("Reply: {reply}", { reply: r.reply }) : undefined,
+            description: [
+              r.reply ? t("Reply: {reply}", { reply: r.reply }) : "",
+              r.policy
+                ? t("Platform: {platform}; session header: {header}; cache key: {key}; recovery: {recovery}", {
+                    platform: r.policy.platform,
+                    header: r.policy.session_header || t("none"),
+                    key: r.policy.prompt_cache_key ? t("on") : t("off"),
+                    recovery: r.policy.recover_session ? t("on") : t("off"),
+                  })
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
           },
         );
       else toast.error(t("Connection failed: {error}", { error: r.error ?? t("unknown") }));
@@ -540,6 +696,9 @@ function ProfileSheet({
         user_agent: userAgent.trim(),
         custom_headers: format === "bedrock-gateway" ? customHeaders : "",
         clear_custom_headers: clearCustomHeaders,
+        session_header_mode: sessionHeaderMode,
+        session_recovery_mode: sessionRecoveryMode,
+        prompt_cache_key_mode: promptCacheKeyMode,
         retry,
       });
       if (isNew)
@@ -581,7 +740,7 @@ function ProfileSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side="right"
-        className="flex flex-col gap-0 p-0 data-[side=right]:min-w-[420px] data-[side=right]:sm:max-w-xl"
+        className="flex flex-col gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl"
       >
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
@@ -600,6 +759,28 @@ function ProfileSheet({
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
+          {isNew && (
+            <div className="grid gap-2">
+              <Label>{t("Configuration template (optional)")}</Label>
+              <Select value={template} onValueChange={applyTemplate}>
+                <SelectTrigger>
+                  <SelectValue placeholder={t("Start from a provider template")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(PROFILE_TEMPLATES).map(([id, tpl]) => (
+                    <SelectItem key={id} value={id}>
+                      {tpl.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-muted-foreground text-xs">
+                {t(
+                  "Fills format, base URL, model, thinking, effort and output settings; clears an entered API key. Nothing is saved or requested. Confirm model access, billing and terms with the provider.",
+                )}
+              </p>
+            </div>
+          )}
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-2">
               <Label htmlFor="p-name">{t("Name")}</Label>
@@ -764,19 +945,75 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-session-header">{t("Custom session header (optional)")}</Label>
-            <Input
-              id="p-session-header"
-              className="font-mono"
-              placeholder={t("e.g. x-session-id (empty = not sent)")}
-              value={sessionHeaderKey}
-              onChange={(e) => setField({ sessionHeaderKey: e.target.value })}
-            />
+            <Label htmlFor="p-session-header-mode">{t("Session routing header")}</Label>
+            <Select
+              value={sessionHeaderMode}
+              onValueChange={(v) => setField({ sessionHeaderMode: v as typeof sessionHeaderMode })}
+            >
+              <SelectTrigger id="p-session-header-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("Automatic")}</SelectItem>
+                <SelectItem value="custom">{t("Custom")}</SelectItem>
+                <SelectItem value="off">{t("Off")}</SelectItem>
+              </SelectContent>
+            </Select>
             <p className="text-muted-foreground text-xs">
-              {rich(
-                t(
-                  "Once a header name is set, every request carries this HTTP header, with the value filled in automatically as the <b>current session's session id</b> (chat sessions like conv-12, workers like exp3-worker-i87). Meant for gateways that do prompt caching / sticky routing on a session-id header; stable across turns of one session, distinct across sessions. Leave empty to not send it.",
-                ),
+              {t(
+                "Automatic uses verified defaults for the endpoint and API format. Unknown endpoints send no routing header.",
+              )}
+            </p>
+            {sessionHeaderMode === "custom" && (
+              <Input
+                id="p-session-header"
+                className="font-mono"
+                placeholder={t("e.g. x-session-id")}
+                value={sessionHeaderKey}
+                onChange={(e) => setField({ sessionHeaderKey: e.target.value })}
+              />
+            )}
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="p-session-recovery-mode">{t("Expired session recovery")}</Label>
+            <Select
+              value={sessionRecoveryMode}
+              onValueChange={(v) => setField({ sessionRecoveryMode: v as typeof sessionRecoveryMode })}
+            >
+              <SelectTrigger id="p-session-recovery-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("Automatic")}</SelectItem>
+                <SelectItem value="off">{t("Off")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-muted-foreground text-xs">
+              {t("Known expired bindings can recover once per call. Your conversation stays the same.")}
+            </p>
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="p-prompt-cache-key-mode">{t("Prompt cache key")}</Label>
+            <Select
+              value={promptCacheKeyMode}
+              onValueChange={(v) => setField({ promptCacheKeyMode: v as typeof promptCacheKeyMode })}
+            >
+              <SelectTrigger id="p-prompt-cache-key-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("Automatic")}</SelectItem>
+                <SelectItem value="session" disabled={format === "anthropic" || format === "bedrock-gateway"}>
+                  {t("Use session key")}
+                </SelectItem>
+                <SelectItem value="off">{t("Off")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-muted-foreground text-xs">
+              {t(
+                "Automatic sends a stable key only for verified endpoints. Use session key for a compatible Chat or Responses gateway. Off disables this field, not the provider cache.",
               )}
             </p>
           </div>
@@ -798,6 +1035,18 @@ function ProfileSheet({
               )}
             </p>
           </div>
+
+          <CachePolicyPreview
+            enabled={open}
+            input={{
+              provider: format,
+              base_url: baseUrl,
+              session_header_key: sessionHeaderKey,
+              session_header_mode: sessionHeaderMode,
+              session_recovery_mode: sessionRecoveryMode,
+              prompt_cache_key_mode: promptCacheKeyMode,
+            }}
+          />
 
           <div className="grid gap-2">
             <Label htmlFor="p-api-key">{keyLabel}</Label>

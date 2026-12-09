@@ -13,6 +13,7 @@ import {
   DownloadIcon,
   FileUpIcon,
   InfoIcon,
+  RotateCcwIcon,
   SearchIcon,
   ShieldAlertIcon,
   TriangleAlertIcon,
@@ -99,7 +100,9 @@ export default function FindingsPage() {
   const [state, dispatch] = React.useReducer(findingsPageReducer, urlView as FindingView, (initialView) => ({
     ...createInitialFindingsPageState(),
     view: initialView,
+    company,
   }));
+  if (state.company !== company) dispatch({ type: "companyChanged", company });
   React.useEffect(() => {
     dispatch({ type: "viewChanged", view: urlView as FindingView });
   }, [urlView]);
@@ -125,6 +128,9 @@ export default function FindingsPage() {
     .map((item) => item.id)
     .join(",");
   const retestRefreshVersion = React.useRef(0);
+  // Finding ids queued for a bulk retest from the selection toolbar; null while the dialog is closed.
+  const [bulkRetestIds, setBulkRetestIds] = React.useState<string[] | null>(null);
+  const retestIds = retestFinding?.finding_id ? [retestFinding.finding_id] : bulkRetestIds;
   const filterFingerprint = JSON.stringify([
     severity,
     status,
@@ -246,9 +252,6 @@ export default function FindingsPage() {
   }, []);
 
   // When opening the export dialog, default the scope to "Selected" if any rows are checked, else "Current filter".
-  function openExport() {
-    dispatch({ type: "exportOpened" });
-  }
 
   async function doExport() {
     dispatch({ type: "request/started", key: "export" });
@@ -291,14 +294,6 @@ export default function FindingsPage() {
   expandedGroupsRef.current = expandedGroups;
   groupFindingsRef.current = groupFindings;
   visibleGroupKeysRef.current = new Set(groups.map(findingGroupKey));
-
-  // A company switch drops the picked asset node: the node may belong to the
-  // company we just left, and the tree is about to be reloaded under the new one.
-  React.useEffect(() => {
-    // company is a trigger here, not a value the effect reads.
-    void company;
-    dispatch({ type: "assetScopeSelected", scope: null });
-  }, [company]);
 
   // The asset view's right-hand list = the flat list + a filter for the selected subtree, so both views share one list state.
   const activeAssetScope = view === "asset" ? assetScope : null;
@@ -508,19 +503,6 @@ export default function FindingsPage() {
     },
     [loadAssetTree, loadFlat, loadGroup, refreshGroups, view],
   );
-
-  // Reset every view's pagination and expansion when a shared finding filter changes.
-  React.useEffect(() => {
-    void filterFingerprint;
-    // Filters change the tree too; the previously selected node may no longer be in it, so the reducer falls back to "All assets".
-    dispatch({ type: "filterFingerprintChanged" });
-  }, [filterFingerprint]);
-
-  // Switching asset nodes means a different result set; go back to page one.
-  React.useEffect(() => {
-    void assetScope;
-    dispatch({ type: "pagination/pageChanged", page: 1 });
-  }, [assetScope]);
 
   // The asset tree is queried once on view entry / filter change (plus actively re-pulled by
   // refreshAfterMutation after this page mutates a finding); no polling.
@@ -1133,9 +1115,18 @@ export default function FindingsPage() {
                     ))}
                   </SelectContent>
                 </Select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkRetestIds([...selectedIds])}
+                  title={t("Retest the selected findings")}
+                >
+                  <RotateCcwIcon /> {t("Retest")}
+                </Button>
               </div>
             )}
-            <Button size="sm" variant="outline" onClick={openExport}>
+            <Button size="sm" variant="outline" onClick={() => dispatch({ type: "exportOpened" })}>
               <DownloadIcon /> {t("Export")}
             </Button>
           </div>
@@ -1319,24 +1310,28 @@ export default function FindingsPage() {
         )}
       </div>
 
-      {retestFinding?.finding_id ? (
+      {retestIds ? (
         <FindingRetestDialog
-          key={retestFinding.finding_id}
-          findingId={retestFinding.finding_id}
-          findingName={retestFinding.name || retestFinding.vulnclass || retestFinding.summary}
+          key={retestIds.join(",")}
+          findingIds={retestIds}
+          findingName={
+            retestFinding ? retestFinding.name || retestFinding.vulnclass || retestFinding.summary : undefined
+          }
           onStarted={(retest) => {
-            const findingId = retestFinding.finding_id;
-            if (!findingId || retest.conversation_id == null || !["pending", "running"].includes(retest.status)) return;
+            if (retest.conversation_id == null || !["pending", "running"].includes(retest.status)) return;
             retestRefreshVersion.current++;
             const active: ActiveFindingRetest = {
               id: retest.id,
-              finding_id: findingId,
+              finding_id: String(retest.finding_id),
               conversation_id: retest.conversation_id,
               status: retest.status === "pending" ? "pending" : "running",
             };
             dispatch({ type: "retestStarted", retest: active });
           }}
-          onClose={() => setRetestFinding(null)}
+          onClose={() => {
+            setRetestFinding(null);
+            setBulkRetestIds(null);
+          }}
         />
       ) : null}
 

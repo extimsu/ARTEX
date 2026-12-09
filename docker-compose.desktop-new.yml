@@ -1,0 +1,77 @@
+# Docker Desktop overlay for Windows and macOS. Layer it over the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d --build
+#
+# or, with the published image:
+#
+#   docker compose -f docker-compose.ghcr.yml -f docker-compose.desktop.yml up -d
+#
+# Why this exists: on a VM-backed Docker host the agent-isolation self-test
+# (the fail-closed privilege drop, PR #510) refuses to start when /app/data,
+# /app/keys and /app/skills are HOST bind mounts, so the container crash-loops
+# at startup with "self-test failed ... Bash can create files in /app/data ...".
+# At startup the server runs as root and chowns/chmods those paths so the
+# uid-10001 agent executor cannot write to them; on Docker Desktop it cannot:
+#   - Windows/WSL forces the bind mount world-writable (0777) and ignores
+#     chown/chmod, so the self-test's "writable by others" check trips.
+#   - macOS serves the mount as a "fakeowner" filesystem that reports
+#     root:root 0755 inside the container but does not enforce it, so uid 10001
+#     can still create files. (This is also why the `chmod -R go-w` workaround
+#     from #549 helps on WSL but does nothing on a Mac.)
+#
+# This overlay swaps those three host bind mounts for Docker-managed named
+# volumes, which live inside the Docker VM's own filesystem where the server's
+# chown/chmod take effect, so isolation stays ENABLED (no -dev-insecure-no-isolation).
+# The default docker-compose.yml is left untouched, so native-Linux installs,
+# where host bind mounts work, keep their ./data, ./keys and ./skills directories.
+#
+# Named volumes persist across rebuilds. /app/skills is seeded from the image's
+# baked skills the first time the volume is created; later image skill updates do
+# not overwrite it. Inspect or refresh the volumes from the host with, e.g.:
+#   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp artex:/app/data ./data
+#   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./skills/. artex:/app/skills
+services:
+  artex:
+    # Overrides the base artex bind mounts by container path: these three named
+    # volumes replace ./data, ./keys and ./skills. pgdata and everything else are
+    # inherited from the base file unchanged.
+    volumes:
+      - data:/app/data
+      - keys:/app/keys
+      - skills:/app/skills
+
+  artex-runner:
+    # The base file binds the runner's /app/data/tasks and /app/data/egress-audit
+    # to ./data/... on the host. With the artex service moved to the `data` named
+    # volume above, those binds point at DIFFERENT storage than the panel writes
+    # to: the panel creates /app/data/tasks/<id>/<intent> inside the volume while
+    # the worker gets an empty host directory mounted at /workspace, so every
+    # exec dies with `OCI runtime exec failed: ... chdir to cwd
+    # ("/workspace/<intent>"): no such file or directory`. Re-point both at the
+    # same volume, by subpath, so panel and runner share one filesystem.
+    volumes:
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      # resolveHostWorkspaceRoot (sandbox/docker.go) normally discovers the host
+      # path behind /app/data/tasks by inspecting the runner's own bind mount.
+      # A volume mount reports the volume root as its Source, which would drop
+      # the subpath, so give the worker bind source explicitly. These are paths
+      # inside the Docker VM, which is where the daemon resolves bind sources.
+      # The `artex_` prefix is the compose project name; change it if you run
+      # with -p / COMPOSE_PROJECT_NAME set to something else.
+      ARTEX_HOST_WORKSPACE_ROOT: /var/lib/docker/volumes/artex_data/_data/tasks
+      ARTEX_HOST_AUDIT_ROOT: /var/lib/docker/volumes/artex_data/_data/egress-audit
+
+volumes:
+  data:
+  keys:
+  skills:

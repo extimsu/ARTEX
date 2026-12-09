@@ -393,3 +393,35 @@ func TestDialMismatchOpensOneNewIPRequest(t *testing.T) {
 		t.Fatalf("dialled %v", got)
 	}
 }
+
+// A datagram to a name whose address moved off its pin gets no address: it
+// opens one new_ip request on the pin's key and fails at once, naming the new
+// address and the pin. After the approval the same datagram resolves to it.
+func TestPinnedUDPMismatchOpensNewIPRequest(t *testing.T) {
+	d := targetTestDB(t)
+	ic, res, _ := pgDialGate(t, d)
+	res.set("app.example.com", "203.0.113.7")
+	scope := taskScope(t, d, ic, time.Minute)
+	ctx := WithTargetScope(t.Context(), scope)
+	pinURL(t, d, ic, scope, "http://app.example.com:53/")
+	resolve := PinnedUDP4Resolver("socks5-udp", true)
+	if got, err := resolve(ctx, "app.example.com:53"); err != nil || got.String() != "203.0.113.7:53" {
+		t.Fatalf("pinned datagram: %v %v", got, err)
+	}
+
+	res.set("app.example.com", "203.0.113.9")
+	got, err := resolve(ctx, "app.example.com:53")
+	want := "TARGET_APPROVAL_PENDING: the connection to app.example.com:53 was not opened: app.example.com now resolves to 203.0.113.9, outside pin v1 (203.0.113.7) of task " + scope.TaskID
+	if err == nil || got != nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("datagram after the rebind: %v %v", got, err)
+	}
+	detail, tgt := openTarget(t, d, scope)
+	if tgt.Reason != "new_ip" || !slices.Equal(tgt.ResolvedIPs, []string{"203.0.113.9"}) || detail.ToolName != "socks5-udp" ||
+		!strings.Contains(string(detail.ToolInput), `"udp": "app.example.com:53"`) {
+		t.Fatalf("request = %+v, target %+v", detail, tgt)
+	}
+	approveAll(t, d, ic, scope)
+	if got, err := resolve(ctx, "app.example.com:53"); err != nil || got.String() != "203.0.113.9:53" {
+		t.Fatalf("after the approval: %v %v", got, err)
+	}
+}

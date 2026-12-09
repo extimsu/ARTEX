@@ -31,13 +31,14 @@ function isIPv6(value: string): boolean {
   if (!value.includes(":") || /[^0-9a-f:.]/i.test(value) || value.includes(":::")) return false;
   const halves = value.split("::");
   if (halves.length > 2) return false;
-  const countSegments = (half: string): number | null => {
+  // An embedded IPv4 tail may only end the whole address, i.e. the last half.
+  const countSegments = (half: string, last: boolean): number | null => {
     if (!half) return 0;
     const segments = half.split(":");
     let count = 0;
     for (const [index, segment] of segments.entries()) {
       if (segment.includes(".")) {
-        if (index !== segments.length - 1 || !isIPv4(segment)) return null;
+        if (!last || index !== segments.length - 1 || !isIPv4(segment)) return null;
         count += 2;
       } else {
         if (!/^[0-9a-f]{1,4}$/i.test(segment)) return null;
@@ -46,8 +47,8 @@ function isIPv6(value: string): boolean {
     }
     return count;
   };
-  const left = countSegments(halves[0]);
-  const right = countSegments(halves[1] ?? "");
+  const left = countSegments(halves[0], halves.length === 1);
+  const right = countSegments(halves[1] ?? "", true);
   if (left === null || right === null) return false;
   return halves.length === 2 ? left + right < 8 : left === 8;
 }

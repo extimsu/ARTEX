@@ -115,17 +115,26 @@ func (s *Server) runningTaskCount(excludeID string) int {
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false, false)
+	return s.admitTaskWhen(t, mode, false, false, false)
+}
+
+// admitTaskForced is the explicit-operator admission path (a manual deepen of a
+// finding). It bypasses the concurrency *capacity*/FIFO-backlog queue so a human
+// priority-10 verification runs at once instead of starving behind the task's own
+// autonomous subtasks; it still queues when the task has no runnable LLM. The cap
+// exists to throttle autonomous task fan-out, not a deliberate operator request.
+func (s *Server) admitTaskForced(t *Task, mode string) (queued bool, err error) {
+	return s.admitTaskWhen(t, mode, false, false, true)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true, false)
+	return s.admitTaskWhen(t, "resume", true, false, false)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive bool) (queued bool, err error) {
+func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive, force bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -202,6 +211,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	readyBacklog := enabled && s.hasReadyQueuedTask(t.ID)
 	atCapacity := enabled && s.runningTaskCount(t.ID) >= limit
 	shouldQueue := enabled && (!ready || readyBacklog || atCapacity)
+	// A forced admission (manual deepen) ignores capacity and FIFO backlog — it may
+	// run over the cap as an explicit operator action — but still queues when no
+	// runnable LLM exists, so it never holds a slot it cannot use.
+	if force {
+		shouldQueue = enabled && !ready
+	}
 
 	// Install the execution barrier before reviving a terminal/paused task. Without
 	// this ordering, its already-running worker loops can claim the newly-opened
@@ -408,7 +423,7 @@ func (s *Server) reviveTaskFromAgent(t *Task) {
 	if t == nil {
 		return
 	}
-	if _, err := s.admitTaskWhen(t, "resume", false, true); err != nil {
+	if _, err := s.admitTaskWhen(t, "resume", false, true, false); err != nil {
 		log.Printf("[revive] task %s skipped automatic agent revival: %v", t.ID, err)
 	}
 }
