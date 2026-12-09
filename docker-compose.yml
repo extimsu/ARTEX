@@ -135,6 +135,11 @@ services:
       ARTEX_TASK_NET_PREFIX: ${ARTEX_TASK_NET_PREFIX:-artex-task-}
       ARTEX_EGRESS_NET: ${ARTEX_EGRESS_NET:-egress-net}
       ARTEX_TASK_DNS: ${ARTEX_TASK_DNS:-}
+      # Opt-in only. "1" grants workers CAP_NET_RAW, drops no-new-privileges, and
+      # puts each task network on a route so raw/UDP scans (nmap -sU) work. This
+      # reduces sandbox isolation — leave empty unless you need in-sandbox UDP, and
+      # ensure the Docker host can actually route to your target subnet.
+      ARTEX_SANDBOX_RAW_EGRESS: ${ARTEX_SANDBOX_RAW_EGRESS:-}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer $$ARTEX_RUNNER_TOKEN\" http://127.0.0.1:8789/v1/health"]
       interval: 5s

@@ -16,14 +16,21 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
+      bash ca-certificates curl dnsutils git iputils-ping jq libcap2-bin netcat-openbsd \
       nmap openssh-client perl python3 procps; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
     mkdir -p /workspace /home/exec; \
     chown -R 10001:10001 /workspace /home/exec; \
-    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} + ; \
+    # Grant the stock nmap cap_net_raw so a non-root worker can run raw/UDP scans
+    # WHEN the operator opts into raw egress (ARTEX_SANDBOX_RAW_EGRESS): the runner
+    # then adds NET_RAW to the bounding set and drops no-new-privileges. Without
+    # that opt-in the file capability is inert (no-new-privileges + no CapAdd), so
+    # this is safe by default. Set after the setuid strip above, which does not
+    # touch file capabilities.
+    setcap cap_net_raw,cap_net_bind_service+ep /usr/bin/nmap
 
 # artex-runner sets PYTHONPYCACHEPREFIX to this directory so Python never reads
 # a __pycache__ shipped inside /workspace. Prebuilding the system modules here
